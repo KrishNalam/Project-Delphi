@@ -28,16 +28,18 @@ STATE_NAMES = {
     "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina", "south dakota", "tennessee", "texas",
     "utah", "vermont", "virginia", "washington", "west virginia", "wisconsin", "wyoming",
 }
+US_CITIES = {"nyc", "sf", "south sf", "la"}  # SimplifyJobs writes these without a state
 SEARCH_COUNTRY = {"canada": ("Canada", "Canada"), "usa": ("United States", "USA")}  # (location, Indeed country)
 
 
 def country_of(location):
     """'canada', 'usa', 'other', or None when it can't tell (e.g. bare 'Remote')."""
+    location = re.sub(r"^remote in ", "", location, flags=re.I)  # "Remote in UK" names a country, bare "Remote" doesn't
     low = location.lower()
     if "canada" in low or re.search(rf",\s*({PROVINCES})\b", location):
         return "canada"
     if (re.search(r"\b(usa|united states)\b|\bu\.s\.", low) or re.search(rf",\s*({STATES})\b", location)
-            or low in STATE_NAMES or location.startswith("US ")):
+            or low in STATE_NAMES or low in US_CITIES or re.search(r"\bUS\b", location)):
         return "usa"
     return None if "remote" in low else "other"
 
