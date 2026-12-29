@@ -40,7 +40,9 @@ def keep(job, countries, needs_us_sponsorship=True, degree=None, terms=()):
     us_ok = "usa" in countries and not (needs_us_sponsorship and (
         job["sponsorship"] in BAD_SPONSORSHIP or NO_SPONSOR.search(job["description"])))
     places = set(job["countries"])
-    return ("canada" in places and ca_ok) or ("usa" in places and us_ok) or (None in places and (ca_ok or us_ok))
+    # ["Remote", "United States"] is remote in the US: a place we can't tell only counts when no country is named.
+    unknown = None in places and not places & {"canada", "usa"}
+    return ("canada" in places and ca_ok) or ("usa" in places and us_ok) or (unknown and (ca_ok or us_ok))
 
 def blocked(job, terms):
     """The /block term that rules this job out: whole words of the company name ("amazon" covers Amazon Web

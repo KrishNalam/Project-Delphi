@@ -25,6 +25,26 @@ def test_country_of():
     assert country_of("Remote") is None
 
 
+def test_country_of_list_wording():
+    """How the GitHub lists write places: bare city abbreviations, and "Remote in X"."""
+    for place in ["NYC", "SF", "LA", "South SF", "Remote in USA", "Remote in US", "Remote (US)", "Remote in Texas"]:
+        assert country_of(place) == "usa", place
+    assert country_of("Remote in Canada") == "canada"
+    assert country_of("Remote") is None
+    for place in ["Remote in UK", "Remote in Germany", "Lagos, Nigeria"]:
+        assert country_of(place) == "other", place
+
+
+def test_keep_remote_with_country():
+    """Remote next to a country is remote in that country, not an unknown place that passes everywhere."""
+    us, ca = job(locations=["Remote", "United States"]), job(locations=["Remote", "Toronto, Canada"])
+    assert keep(us, ["usa"]) and not keep(us, ["canada"])
+    assert keep(ca, ["canada"]) and not keep(ca, ["usa"])
+    citizens = job(locations=["Remote", "United States"], sponsorship="U.S. Citizenship is Required")
+    assert not keep(citizens, ["canada", "usa"])
+    assert keep(job(locations=["Remote", "London, UK"]), ["canada"])  # still can't tell: kept
+
+
 def test_keep():
     both = ["canada", "usa"]
     assert keep(job(), both)
