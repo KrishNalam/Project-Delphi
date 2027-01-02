@@ -73,3 +73,6 @@ fixes", "Third review fixes" commits).
 - 2026-10-29: 30 commits on `improvements`, PR #1 opened from the fork. Live verification scripts lived in
   `/tmp/delphi-verify` (gone after reboot): `fill_live.py` fills a posting with stubbed answers and screenshots it;
   `e2e.py` runs digest → /auto → apply with a fake Telegram that taps Cancel. Nothing deployed: no secrets on the server.
+- 2027-01-02: split into two parts (branch `two-parts`): `find.py` and `autoapply.py`, one apply run at a time, one id per
+  posting, unconfirmed submits recorded and not retried, sign-ins through Yggdrasil, pinned packages. Verified with the offline
+  tests only: no real search, sign-in or submit was made with this version.
