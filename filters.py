@@ -52,26 +52,47 @@ def blocked(job, terms):
     return next((t for t in terms if f" {t} " in company or f" {t} " in title), None)
 
 
-# Sites that host many companies' forms: the company is in the path there (jobs.lever.co/acme/...).
-SHARED_HOSTS = re.compile(r"(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkdaysite\.com"
-                          r"|jobvite\.com|recruitee\.com|teamtailor\.com|rippling\.com|dayforcehcm\.com)$")
-FORM_HOSTS = re.compile(r"^(docs|forms|sites)\.google\.com$")  # anyone's form, not Google's
+# Form services, job boards and applicant systems. A page there belongs to the company that uses it: the service's own name,
+# in the address or on the page, says nothing about whose job it is. (Google's own jobs are on google.com and careers.google.com.)
+SERVICES = re.compile(r"(^|\.)((docs|forms|sites|drive)\.google\.com|forms\.gle|forms\.(office|microsoft)\.com|forms\.cloud\.microsoft"
+                      r"|(typeform|jotform|airtable|surveymonkey|formstack|cognitoforms|wufoo|zohopublic|zohorecruit|tally)\.(com|so)"
+                      r"|(linkedin|indeed|glassdoor|ziprecruiter|monster|joinhandshake|wellfound|builtin|otta|dice|talent|jobright"
+                      r"|welcometothejungle|eluta|jobbank)\.(com|ca|gc\.ca|ai)|simplify\.jobs|lnkd\.in"
+                      r"|greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkday(jobs|site)\.com|icims\.com"
+                      r"|jobvite\.com|recruitee\.com|teamtailor\.com|rippling\.com|dayforcehcm\.com|successfactors\.(com|eu)|sapsf\.\w+"
+                      r"|ns2cloud\.com|oraclecloud\.com|taleo\.net|ultipro\.(com|ca)|adp\.com|paylocity\.com|paycomonline\.net"
+                      r"|bamboohr\.com|breezy\.hr|applytojob\.com|pinpointhq\.com|personio\.(de|com)|eightfold\.ai|avature\.net"
+                      r"|phenompeople\.com|hirebridge\.com|njoyn\.com|gem\.com)$", re.I)
+# ... and of those, the ones with the company in the path (jobs.lever.co/acme/...).
+IN_PATH = re.compile(r"(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkdaysite\.com|jobvite\.com"
+                     r"|recruitee\.com|rippling\.com|dayforcehcm\.com|eightfold\.ai|gem\.com)$", re.I)
+# What companies put around their name in an address: acmecareers.com, join-acme.com, company=acmeP (SuccessFactors).
+AROUND = (r"(?:join|workat|workfor|careersat|jobsat|lifeat|my|the)?",
+          r"(?:careers?|jobs?|hiring|recruit(?:ing|ment)?|talent|students?|campus|internships?|group|inc|corp|ltd|canada|usa?|global)*")
 
 
 def company_in(job, names):
     """The name in `names` this job belongs to, else None: whole words of its company ("acme" covers Acme Robotics), of
-    the names its page gave itself (job["seen_as"]), or of its link's address (jobs.acme.com, jobs.lever.co/acme), since
-    a company read from a link can be wrong."""
+    the names its page gave itself (job["seen_as"]), or of its link's address, since a company read from a link can be
+    wrong."""
     url = urlparse(job.get("url") or "")
-    host = (url.hostname or "").lower()
-    address = [] if FORM_HOSTS.search(host) else host.split(".")
-    if SHARED_HOSTS.search(host):
-        # /acme/..., or /en-US/recruiting/acme/...: the first part that's a name. Greenhouse embeds: ?for=acme
-        parts = [p for p in unquote(url.path).split("/") if p and not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?|recruiting", p, re.I)]
-        address += parts[:1] + parse_qs(url.query).get("for", [])
-    texts = [f" {block_term(t)} " for t in (job["company"], *(job.get("seen_as") or ()), *address)]
-    return next((n for n in names or () if (name := block_term(n)) and any(
-        f" {name} " in text or text.replace(" ", "") == name.replace(" ", "") for text in texts)), None)
+    host, query = (url.hostname or "").lower(), {k.lower(): v for k, v in parse_qs(url.query).items()}
+    service = SERVICES.search(host)
+    address = (host[:service.start()] if service else host).split(".")
+    if IN_PATH.search(host):
+        # /acme/..., or /en-US/recruiting/acme/...: the first part that's a name
+        address += [p for p in unquote(url.path).split("/")
+                    if p and not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?|recruiting|embed|api", p, re.I)][:1]
+    if service:  # Greenhouse embeds: ?for=acme. SuccessFactors: ?company=acmeP
+        address += query.get("for", []) + [re.sub(r"(?<=\w\w)(prod|[PT]\d?)$", "", c) for c in query.get("company", [])]
+        address += query.get("company", [])
+    words = [f" {block_term(t)} " for t in (job["company"], *(job.get("seen_as") or ()), *address)]
+    joined = [block_term(part).replace(" ", "") for part in address]
+    for n in names or ():
+        if (name := block_term(n)) and (any(f" {name} " in text for text in words) or any(
+                re.fullmatch(AROUND[0] + re.escape(name.replace(" ", "")) + AROUND[1], part) for part in joined)):
+            return n
+    return None
 
 
 def block_term(text):

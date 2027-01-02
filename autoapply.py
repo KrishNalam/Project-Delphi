@@ -11,6 +11,8 @@ calls this file for each step, so that the rules below hold whatever it does:
                                                        filled form; says no if it mustn't be sent
     autoapply.py mark <job link> submitted             it went through: logged, and off the list
     autoapply.py mark <job link> not-sent [<picture>]  the site showed that nothing was sent (a run needs the picture)
+    autoapply.py mark <job link> not-pressed <form page link> <picture>
+                                                       AgentSurf wants a person's yes for the last button: for the user
     autoapply.py mark <job link> "Needs: ..."          set the row's Status
 
 Never applied to: anything in applied.csv, a submit that was never confirmed, and the companies under never_apply and
@@ -37,7 +39,7 @@ import llm
 import sources
 import workday
 from config import CODE, FROM_DOTENV, PROFILE, ROOT, env
-from store import (already_applied, job_by_url, link_key, log_application, not_sent, refusal, save_job, set_status,
+from store import (MAYBE, already_applied, job_by_url, link_key, log_application, not_sent, refusal, save_job, set_status,
                    similar, submitting, unconfirmed)
 from web import company_names, describe, direct_url, fetch, final_url, sign_in
 
@@ -119,11 +121,17 @@ def denied():
               "~/.claude/.credentials.json", "~/.config/yggdrasil/**", "~/.local/share/delphi-rollback/**",
               "~/.local/state/yggdrasil/**", "~/.config/gh/**", "//**/*.kdbx"]
     fixed = [f"/{CODE}/*.py", f"/{CODE}/apply_prompt.md", f"/{ROOT}/profile.yaml", f"/{ROOT}/applied.csv"]  # mark writes it
-    mail = [f"mcp__claude_ai_Gmail__{verb}*" for verb in (
+    # Nothing that reaches other people, sessions or agents, on whatever server it is. Reading mail stays, for the codes.
+    outward = [f"mcp__*__{verb}*" for verb in (
         "send", "reply", "forward", "create", "delete", "trash", "untrash", "update", "label", "unlabel", "apply", "mark",
-        "unmark", "download")]
-    return [*(f"Read({p})" for p in secret), *(f"Edit({p})" for p in fixed), *mail,
-            "mcp__yggdrasil__*", "mcp__claude_ai_Claude_Docs__*", "Agent", "RemoteTrigger", "CronCreate"]
+        "unmark", "download", "post", "publish", "share", "comment", "invite", "schedule", "add", "upload", "write", "edit",
+        "list_events")]
+    servers = [f"mcp__{name}__*" for name in ("yggdrasil", "claude-code-remote", "t3-code", "claude_ai_Claude_Docs")]
+    tools = ["Agent", "Workflow", "SendMessage", "SendToProject", "SendToProjectContext", "SendUserFile", "SendUserMessage",
+             "PushNotification", "ListAgents", "RemoteTrigger", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
+             "TeamCreate", "Artifact", "ArtifactComments", "ArtifactData", "SavePlugin", "Skill", "EnterWorktree",
+             "Bash(claude *)", "Bash(gh *)", "Bash(mail *)", "Bash(sendmail *)"]
+    return [*(f"Read({p})" for p in secret), *(f"Edit({p})" for p in fixed), *outward, *servers, *tools]
 
 
 def both_in_one():
@@ -155,7 +163,8 @@ def fill_scratch():
 def job_for(url):
     """The job behind a link: the saved one, else its row in the list, else one named from the posting's page."""
     listed = next((job for job, _ in joblist.rows() if link_key(job["url"]) == link_key(url)), None)
-    return job_by_url(url) or listed or job_from_url(url)
+    saved = job_by_url(url)
+    return {**saved, "url": listed["url"]} if saved and listed else saved or listed or job_from_url(url)
 
 
 def finish(job, url, result, reason=""):
@@ -228,7 +237,7 @@ async def _fill(job, url, work, with_transcript):
     for left_over in ("answers.json", "decision"):  # from an earlier try
         (work / left_over).unlink(missing_ok=True)
     form = job
-    why = refusal(job)
+    why = refusal(job, sure=True)
     if not why:
         form = {**job, "url": await find_form(job["url"])}
         for page in {job["url"], form["url"]}:  # who these pages say they are, in case the listing had it wrong
@@ -304,7 +313,8 @@ async def _fill(job, url, work, with_transcript):
 
 
 def refused(job, url, why):
-    joblist.set_status(url, CHECK_EMAIL if unconfirmed(job) else f"Skipped: {why}")
+    joblist.set_status(url, CHECK_EMAIL if unconfirmed(job) else f"Needs: you, {why}" if why.startswith(MAYBE) else
+                       f"Skipped: {why}")
     print("REFUSED", why, flush=True)
 
 
@@ -358,6 +368,7 @@ def mark(url, status, *more):
             return 1
         seen_as = [*company_names(*fetch(job["url"])), *company_names(*fetch(page))]
         if why := submitting({**job, "seen_as": seen_as}, form_url=page):
+            refused(job, url, why)
             print("NO, don't submit:", why)
             return 1
         pressed.touch()
@@ -369,7 +380,12 @@ def mark(url, status, *more):
             return 0
         finish(job, url, "submitted")
         print("LOGGED")
-    elif status == "not-sent":
+    elif status in ("not-sent", "not-pressed"):
+        page = more[0] if status == "not-pressed" and more else ""
+        more = more[1:] if page else more
+        if status == "not-pressed" and not re.match(r"(https?|file)://", page):
+            print("NO: give the address of the form's page, then a picture of the form that's still there")
+            return 1
         if unconfirmed(job):
             if env("DELPHI_APPLY_RUN"):  # only the user can settle an earlier run's
                 paths, problem = pictures(job, more)
@@ -379,6 +395,8 @@ def mark(url, status, *more):
                 keep_pictures(job, paths, "-not-sent")
             not_sent(job)
             joblist.set_status(url, joblist.LATER)
+        if page:  # AgentSurf wants a person's yes for some buttons
+            joblist.set_status(url, f"Needs: you, open {page} and send it yourself: the form's last button needs a person's yes")
         pressed.unlink(missing_ok=True)
         print("OK, nothing on record as sent. Set the row's Status if you don't try again now.")
     elif not joblist.set_status(url, CHECK_EMAIL if unconfirmed(job) else status):

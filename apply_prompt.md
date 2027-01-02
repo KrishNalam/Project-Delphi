@@ -29,6 +29,7 @@ Every row of `{{ROOT}}/jobs/opportunities.md` (no other list), soonest deadline 
 whose Status is "Not applied", starts with "Queued for Delphi" or says "rerun filler". Of the others:
 - "Needs sign-in: HOST": only if `~/.local/bin/ygg rules` now lists HOST, or the site above it, as `allow` for claude.
 - "Needs: check your email ...": never. It may already have been sent, and only the user can find out.
+- "Needs: you, may be the same job ..." and "Needs: you, open ...": never. Those are the user's.
 - "Needs: ..." anything else: only if `{{ROOT}}/answers.json` or the files in the notes now have what it needed.
 Stop after 15 submissions or about 2.5 hours.
 
@@ -48,7 +49,7 @@ Stop after 15 submissions or about 2.5 hours.
    - `CONFIRM <picture> approve with: submit <code>`: look at the picture, and at the `FILLS` lines for answers cut off in it.
      Only if every field is right and it's the right job, write `submit <code>` to `decision` in that folder, with the code from
      this line. Otherwise write `cancel`, and mark the row with what's wrong.
-   - `REFUSED`: never apply to this one, in any other way either.
+   - `REFUSED`: never apply to this one, in any other way either. The row already says why.
    - `STATUS submitted LOGGED`: done, the row is gone. `STATUS unconfirmed`: leave it, it is not retried. Any other `STATUS` has
      set the row's Status to what's missing.
 4. When the filler can't cope (`STATUS unsupported`, or stuck on a page), do it yourself with AgentSurf, the `web` tool. Your
@@ -61,6 +62,10 @@ Stop after 15 submissions or about 2.5 hours.
    - Then `APPLY mark "<link>" submitted` if the page confirms it. Only if a message that came up after you pressed shows that
      nothing was sent: take a picture of that, `<id>-after.png`, and `APPLY mark "<link>" not-sent <id>-after.png`. If you can't
      tell, leave it: it's on record as unconfirmed and is not retried.
+   - AgentSurf asks for a person's approval before some buttons ("Send application"), and nobody is there to give it. Leave
+     that alone: don't press the button another way (`js`, Enter, another tool) and don't change AgentSurf's settings. Take a
+     picture of the form that's still there, `<id>-after.png`, and
+     `APPLY mark "<link>" not-pressed "<address of the form's page>" <id>-after.png`: the row then tells the user to send it.
    - Not possible: `APPLY mark "<link>" "Needs: you, <what>"`, e.g. "Needs: you, CAPTCHA on the form". Never write "manual apply":
      other programs take that as a request to apply.
    Never try to get past a CAPTCHA or a bot check.

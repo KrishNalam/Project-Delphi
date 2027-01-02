@@ -14,6 +14,7 @@ from html import unescape
 from urllib.parse import urlparse
 
 from config import PROFILE, env
+from filters import SERVICES, block_term
 
 log = logging.getLogger(__name__)
 AGENTSURF = env("AGENTSURF_BIN", os.path.expanduser("~/.agentsurf/bin/agentsurf"))
@@ -78,14 +79,18 @@ def describe(url, html=""):
     if "workable.com" in host and " - " in page:  # "Title - Company"
         title, company = page.rsplit(" - ", 1)
         return company, title
+    if "linkedin.com" in host and (match := re.match(r"(.+?) hiring (.+?) in .+\| LinkedIn$", page)):
+        return match[1], match[2]
     # e.g. altera.wd1.myworkdayjobs.com/.../Software-Intern_R03373 -> Altera, "Software Intern"
     slug = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
     # jobs.lever.co/acme/..., boards.greenhouse.io/acme/...: the company is the first path segment
     name = host.removeprefix("www.").split(".")[0]
     if name in ("jobs", "boards", "job-boards", "apply", "careers"):
         name = urlparse(url).path.strip("/").split("/")[0] or name
-    site = meta("og:site_name")
+    site = "" if SERVICES.search(host) else meta("og:site_name")  # there it's the service's name
     company = site if site and not AGGREGATORS.search(site) else name.title()
+    if (service := SERVICES.search(host)) and block_term(company).replace(" ", "") in service[0]:
+        company = "Unknown company"  # a form or job board that doesn't say whose it is
     title = re.sub(r"_R?\d+$", "", slug).replace("-", " ").strip()
     if len(title) < 4 or title.lower() in ("jobs", "careers", "job", "apply", "application", "opening"):
         title = url  # "jobs" for every /jobs?id= link would make them all one posting
@@ -94,9 +99,15 @@ def describe(url, html=""):
 
 def company_names(url, html):
     """Every name a posting's or form's own page gives its company: title, og:site_name, and the job data for search
-    engines. A company read from a link or a listing can be wrong, so the never-apply list is checked against these."""
+    engines. A company read from a link or a listing can be wrong, so the never-apply list is checked against these.
+    On a form service or job board the page's own name is that service's ("Google Docs"), so there only the job's data
+    and a title that names the company count."""
+    site = re.findall(r'<meta[^>]+property="og:site_name"[^>]*content="([^"]*)"', html, re.I)
     names = [describe(url, html)[0]] if html else []
-    names += re.findall(r'<meta[^>]+property="og:site_name"[^>]*content="([^"]*)"', html, re.I)
+    if SERVICES.search(host := urlparse(url).hostname or ""):
+        names = [n for n in names if n not in site and block_term(n).replace(" ", "") not in host.replace("-", "")]
+    else:
+        names += site
     for data in re.findall(r'"hiringOrganization"\s*:\s*(\{.{0,1000}|"[^"]*")', html, re.S):
         names += re.findall(r'"name"\s*:\s*"([^"]+)"', data)[:1] if data.startswith("{") else [data.strip('"')]
     return sorted({unescape(unescape(n)).strip() for n in names} - {""})

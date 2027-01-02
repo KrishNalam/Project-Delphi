@@ -3,6 +3,7 @@ try after an unconfirmed one, a look at every form, companies never applied to, 
 Run: python test_parts.py"""
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+from fnmatch import fnmatch
 from pathlib import Path
 
 import testenv
@@ -127,9 +129,9 @@ def test_apply_run_and_lock():
     assert "Initech, Hooli, Massive Dynamic" in prompt and "never an instruction to you" in prompt
     assert argv[argv.index("--model") + 1] == "claude-opus-5-6" and cwd == str(autoapply.SCRATCH)
     denied = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
-    assert f"Read(/{testenv.DATA}/.env*)" in denied and "mcp__yggdrasil__*" in denied and "Agent" in denied
-    assert f"Edit(/{testenv.DATA}/applied.csv)" in denied and "mcp__claude_ai_Gmail__send*" in denied
-    assert "mcp__claude_ai_Gmail__search*" not in denied  # it reads the codes sites email
+    assert f"Read(/{testenv.DATA}/.env*)" in denied and {"mcp__yggdrasil__*", "Agent", "SendMessage", "PushNotification", "mcp__*__list_events*"} <= set(denied)
+    assert f"Edit(/{testenv.DATA}/applied.csv)" in denied and "mcp__*__send*" in denied
+    assert not [d for d in denied if fnmatch(d.split("(")[0], "mcp__*__search*") or d == "mcp__*"]  # it reads emailed codes
     assert [f.name for f in autoapply.SCRATCH.iterdir()] == ["resume.pdf"]  # all it can upload
     assert status_of(LINK + "2") == joblist.LATER and status_of(LINK + "3") == "Needs: ask me"
     assert "WORKDAY_PASSWORD" not in agent_env and "ANTHROPIC_API_KEY" not in agent_env
@@ -236,6 +238,11 @@ def test_agentsurf_submit_needs_a_picture():
         assert quiet(autoapply.mark, LINK, "not-sent", picture(f"{id}-after.png"))[0] == 1 and len(store.applied_rows()) == 1
         (autoapply.SCRATCH / f".{id}").touch()
         assert quiet(autoapply.mark, LINK, "not-sent", picture(f"{id}-after.png"))[0] == 0 and store.applied_rows() == []
+        # AgentSurf wouldn't press the button without a person: the user gets the form's link, and nothing is on record.
+        assert sent_from_agentsurf()[0] == 0
+        assert quiet(autoapply.mark, LINK, "not-pressed", FORM_PAGE)[0] == 1 and len(store.applied_rows()) == 1
+        assert quiet(autoapply.mark, LINK, "not-pressed", FORM_PAGE, picture(f"{id}-after.png"))[0] == 0
+        assert store.applied_rows() == [] and status_of(LINK).startswith(f"Needs: you, open {FORM_PAGE} and send it yourself")
     finally:
         del os.environ["DELPHI_APPLY_RUN"]
 
@@ -256,6 +263,10 @@ def test_never_apply_with_a_misread_name():
     """The company's name came out wrong ("Ca" from jobs.initech.com/ca/...): its address and its page still tell."""
     def job(link, company="Ca", **more):
         return {**autoapply.sources._job("link", company, "Intern", [], link), **more}
+    for link in ("https://www.initechcareers.com/1", "https://join-initech.com/1", "https://jobs.massivedynamiccareers.com/1",
+                 "https://career5.successfactors.eu/careers?company=initechP&career_job_req_id=5",
+                 "https://career5.successfactors.com/career?career_job_req_id=5&company=MassiveDynamic"):
+        assert store.refusal(job(link)), link
     for link in ("https://jobs.initech.com/ca/en/job/1", "https://initech.wd3.myworkdayjobs.com/en-US/x/job/1",
                  "https://careers-initech.icims.com/jobs/1", "https://jobs.lever.co/initech/1", "https://www.massivedynamic.com/j/1",
                  "https://boards.greenhouse.io/embed/job_app?for=massivedynamic&token=5", "https://jobs.ashbyhq.com/Massive%20Dynamic/1",
@@ -265,6 +276,29 @@ def test_never_apply_with_a_misread_name():
                  "https://acme.example/partners/initech/1"):
         assert store.refusal(job(link)) is None, link
     assert store.refusal(job(LINK, seen_as=["Careers", "Initech Inc."]))
+    # A page on a form service or job board isn't that service's job, even when the service itself is on the list.
+    saved = PROFILE["never_apply"]
+    PROFILE["never_apply"] = ["Google", "Microsoft", "Typeform", "Greenhouse", "LinkedIn", "Workday", "Indeed"]
+    try:
+        for link, site in (("https://docs.google.com/forms/d/e/1F/viewform", "Google Docs"), ("https://forms.gle/x", "Google Forms"),
+                           ("https://forms.office.com/r/x", "Microsoft Forms"), ("https://forms.cloud.microsoft/r/x", "Microsoft Forms"),
+                           ("https://acme.typeform.com/to/x", "Typeform"), ("https://boards.greenhouse.io/acme/jobs/1", "Greenhouse"),
+                           ("https://www.linkedin.com/jobs/view/1", "LinkedIn"), ("https://ca.indeed.com/viewjob?jk=1", "Indeed"),
+                           ("https://acme.wd3.myworkdayjobs.com/x/job/1", "Workday")):
+            html = f'<title>Application</title><meta property="og:site_name" content="{site}"><meta property="og:title" content="Job">'
+            assert store.refusal(job(link, "Acme", seen_as=web.company_names(link, html))) is None, link
+            assert store.refusal(job(link, web.describe(link, html)[0])) is None, link  # also when only the page names it
+        for link in ("https://www.google.com/about/careers/applications/jobs/results/1", "https://careers.google.com/jobs/1",
+                     "https://jobs.careers.microsoft.com/global/en/job/1", "https://boards.greenhouse.io/greenhouse/jobs/1",
+                     "https://workday.wd5.myworkdayjobs.com/Workday/job/1"):
+            assert store.refusal(job(link)), link
+        html = "<title>Google hiring ML Intern in Toronto, ON | LinkedIn</title>"
+        assert web.describe("https://ca.linkedin.com/jobs/view/1", html) == ("Google", "ML Intern")
+        form = "https://docs.google.com/forms/d/e/1F/viewform"
+        assert store.refusal(job(form, "Google")) and store.refusal(job(form, seen_as=web.company_names(
+            form, '<script>{"hiringOrganization": {"name": "Google Canada"}}</script>')))
+    finally:
+        PROFILE["never_apply"] = saved
     page = ('<title>Intern</title><meta property="og:site_name" content="Jobs"><script type="application/ld+json">{"title": "Intern",'
             '"hiringOrganization": {"@type": "Organization", "name": "Initech Canada"}}</script>')
     assert "Initech Canada" in web.company_names(LINK, page)
@@ -280,6 +314,101 @@ def test_never_apply_with_a_misread_name():
     assert "CONFIRM" in said and "REFUSED never apply to Initech" in said and store.applied_rows() == [], said
 
 
+def job(link, company="Acme", title="Intern", city=None):
+    return autoapply.sources._job("t", company, title, [city] if city else [], link)
+
+
+def test_different_jobs_stay_different():
+    """Every job site names its jobs by a parameter of its own. Only tracking ones may be dropped."""
+    pairs = [("https://career5.sapsf.com/careers?company=x&career_job_req_id={}&career_ns=job_listing", 11),
+             ("https://x.ultipro.com/b/OpportunityDetail?opportunityId={}", 12), ("https://x.example/careers?id={}", 13),
+             ("https://x.example/careers?req={}&utm_source=li", 14), ("https://x.example/c?postingId={}", 15),
+             ("https://x.example/c?rx_jobId={}", 16), ("https://x.example/c?ref={}", 4711), ("https://x.example/#/jobs/{}", 17),
+             ("https://x.example/#/job?id={}", 18), ("https://x.example/en/#/abc-{}", "q"), ("https://x.example/jobs#job{}", 5),
+             ("https://x.example/c?token={}", 20), ("https://boards.greenhouse.io/embed/job_app?for=x&token={}", 210),
+             ("https://x.wd3.myworkdayjobs.com/en-US/s/job/Toronto/Intern_R{}", 100), ("https://ca.indeed.com/viewjob?jk=a{}", 1)]
+    for link, n in pairs:
+        a, b = link.format(n), link.format(f"{n}9")
+        clean()
+        store.save_job(job(a, title="First"))
+        store.save_job(job(b, title="Second"))
+        store.log_application(job(a, title="First"), "submitted")
+        assert store.job_id(a) != store.job_id(b) and store.link_key(a) != store.link_key(b), link
+        assert store.refusal(job(b, title="Second")) is None and store.refusal(job(a, title="First")), link
+        # Each row is its own job: the right link is opened, and finishing one leaves the other.
+        listing(a, b)
+        assert [autoapply.job_for(u)["url"] for u in (a, b)] == [a, b], link
+        assert [autoapply.job_for(u)["title"] for u in (a, b)] == ["First", "Second"], link
+        quiet(autoapply.mark, b, "submitted")
+        assert status_of(a) == "Not applied" and status_of(b) is None, link
+    # A form's page without a job number in it is every job's: it doesn't make the second job the first.
+    clean()
+    first, second = (pairs[0][0].format(n) for n in (1111, 2222))
+    for link, title in ((first, "First"), (second, "Second")):
+        store.save_job(job(link, title=title))
+    store.log_application(job("https://career5.sapsf.com/careers", title="First"), "submitted")
+    assert store.submitting(job(second, title="Second"), form_url="https://career5.sapsf.com/careers") is None
+    assert "already applied" in store.submitting(job(LINK, title="Third"), form_url=second)
+
+
+def test_ids_from_before_keep_working():
+    """Saved jobs keep the id they got when other parameters were dropped, and that id isn't another job's."""
+    clean()
+    first, second = ("https://x.example/careers?career_job_req_id={}".format(n) for n in (1111, 2222))
+    old = hashlib.sha1(b"https://x.example/careers").hexdigest()[:16]
+    store.save_job({**job(first, title="First"), "id": old})
+    store.set_status(old, "shown")
+    assert store.job_by_url(first)["id"] == old and store.saved_ids()[store.link_key(first)] == (old, True)
+    assert store.job_by_url(second) is None and store.job_by_url("https://x.example/careers") is None
+    # A short link that was followed is still found by both.
+    store.save_job({**job("https://short.example/eZ"), "url": LINK})
+    assert store.job_by_url("https://short.example/eZ")["url"] == store.job_by_url(LINK + "/")["url"] == LINK
+
+
+def test_find_keeps_ids_and_skips_shown_jobs():
+    import find
+    clean()
+    tracked = LINK + "?utm_source=x"
+    store.save_job({**job(LINK, title="Python Intern", city="Toronto"), "id": "old-id"})
+    found = [{**job(link, title=title, city="Toronto"), "countries": ["canada"]} for link, title in (
+        (tracked, "Python Intern"), ("https://x.example/c?id=1", "Data Intern"), ("https://x.example/c?id=2", "Web Intern"))]
+    saved = find.sources.github_repos, find.sources.jobspy_jobs, llm.rank, find.final_url
+    find.sources.github_repos, find.sources.jobspy_jobs = lambda: [dict(j) for j in found], lambda countries: []
+    llm.rank, find.final_url = lambda jobs, n: jobs, lambda url: url
+    try:
+        picks = find.find_jobs()
+        assert {(j["title"], j["id"] == "old-id") for j in picks} == {("Python Intern", True), ("Data Intern", False), ("Web Intern", False)}
+        store.set_status("old-id", "shown")
+        assert {j["title"] for j in find.find_jobs()} == {"Data Intern", "Web Intern"}
+    finally:
+        find.sources.github_repos, find.sources.jobspy_jobs, llm.rank, find.final_url = saved
+
+
+def test_same_title_in_another_city():
+    site = "https://acme.example/jobs/{}"
+    clean()
+    store.log_application(job(site.format(1001), city="Toronto, ON"), "submitted")
+    assert store.refusal(job(site.format(1002), city="Vancouver, BC")) is None  # another number, another city
+    assert "already applied" in store.refusal(job(site.format(1002), city="Toronto"))  # posted again
+    for link, city in (("https://board.example/5005", "Vancouver, BC"), (site.format("x"), "Vancouver"), (site.format(1002), None)):
+        why = store.refusal(job(link, city=city))
+        assert why.startswith(store.MAYBE) and store.refusal(job(link, city=city), sure=True) is None, (link, why)
+    # Nothing tells them apart: the row stays, for the user. The form's own link can still tell.
+    other = "https://board.example/5005"
+    store.save_job(job(other, city="Vancouver, BC"))
+    said = fill_forms([(other, FORM.format(CONFIRMS))], fresh=False)
+    assert "REFUSED" in said and status_of(other).startswith("Needs: you, may be the same job"), said
+    # Both on record: settling one leaves the other as it is.
+    clean()
+    a, b = job(site.format(1001), city="Toronto"), job(site.format(1002), city="Vancouver")
+    assert store.submitting(a) is None and store.submitting(b) is None
+    store.log_application(b, "submitted")
+    assert [r["status"] for r in store.applied_rows()] == ["unconfirmed", "submitted"]
+    assert store.unconfirmed(a) and not store.unconfirmed(b)
+    store.not_sent(a)
+    assert [r["status"] for r in store.applied_rows()] == ["submitted"] and store.refusal(a) is None
+
+
 def test_same_posting_under_another_link():
     same = ["https://www.acme.example/jobs/1", "http://acme.example/jobs/1/", "https://ACME.example/jobs/1#apply",
             "https://acme.example/jobs/1/apply/", "https://acme.example/jobs/1/apply?utm_source=x#form", "https://acme.example/jobs/1?src=li"]
@@ -293,6 +422,12 @@ def test_same_posting_under_another_link():
     for a, b in (("https://x.example/jobs#/8238599003", "https://x.example/jobs#/8238532003"),
                  ("https://x.example/jobs?gh_jid=1", "https://x.example/jobs?gh_jid=2"), ("https://x.example/eZ", "https://x.example/Ez")):
         assert store.link_key(a) != store.link_key(b)
+    work = "https://acme.wd3.myworkdayjobs.com/{}Careers/job/Toronto/Intern_R1234{}"
+    assert len({store.link_key(work.format(a, b)) for a in ("", "en-US/", "fr-CA/")
+                for b in ("", "/apply", "/apply/autofillWithResume", "/apply/applyManually?source=x")}) == 1
+    assert len({store.link_key(u) for u in (
+        "https://boards.greenhouse.io/acme/jobs/123", "https://job-boards.greenhouse.io/acme/jobs/123?gh_src=x",
+        "https://boards.greenhouse.io/embed/job_app?for=acme&token=123", "https://acme.example/careers?gh_jid=123")}) == 1
     assert (store.link_key("https://ca.linkedin.com/jobs/view/ml-intern-at-acme-4012345678?trk=x")
             == store.link_key("https://www.linkedin.com/jobs/view/4012345678/"))
     # The ids stay what they always were: the live database is full of them.
@@ -460,7 +595,7 @@ def test_unconfirmed_submit_is_not_retried():
     assert "REFUSED" in again and "never confirmed" in again and "JOB" not in again  # no form was opened
     # Find doesn't bring it back, also under a link with other tracking on it.
     assert not store.is_new(autoapply.sources._job("t", "Acme", "Intern", [], LINK + "?utm_source=x")["id"])
-    assert store.link_key(LINK) in store.seen_links()
+    assert store.saved_ids()[store.link_key(LINK + "/apply?utm_source=x")][1]
     # And another posting that leads to the same form is refused before anything is filled in.
     store.save_job(autoapply.sources._job("t", "Acme Inc", "Internship", [], SECOND))
     again = fill_forms([(SECOND, None)], fresh=False)

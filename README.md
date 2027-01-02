@@ -52,15 +52,19 @@ search and then runs `jobs.py apply`.
 - **Answers** come from `profile.yaml`, `answers.json` and the files named in `apply_notes`. Nothing is made up: what only you
   know turns the row into `Needs: …`.
 - **Never twice.** The last check and the record in `applied.csv` (`unconfirmed`) are one locked step right before Submit is
-  pressed. The record goes only if a message that came up afterwards shows that nothing was sent. Such a job isn't tried again: check your email, then
+  pressed. The record goes only if a message that came up afterwards shows that nothing was sent. A job is the
+  same if its link is, apart from tracking, or if company, title and city are. With the same company and title but nothing
+  that tells two jobs apart, the row becomes `Needs: you, may be the same job…`. Such a job isn't tried again: check your email, then
   `autoapply.py mark <link> submitted`, or `not-sent` to allow another try.
 - **Proof.** Every form is looked at before it's sent, AgentSurf's too: without a fresh picture `autoapply.py` says no.
   `applications/` keeps those pictures, `jobs/automation/runs/` a report per day,
   `usage.csv` the cost of each Claude call. Add rows to `applied.csv` for applications you sent yourself.
 
+- **Some buttons need you.** AgentSurf doesn't press e.g. "Send application" without a person's yes. That row becomes
+  `Needs: you, open <form> and send it yourself…`.
 - **Web pages aren't trusted.** The agent is told that their text is never an instruction. It works in a folder that holds
-  only the resume and transcript, the only files AgentSurf can upload, and its file tools, mail and password tools are cut
-  down (`denied()` in `autoapply.py`). That isn't a wall: it can still run programs. For one, start the run as a separate
+  only the resume and transcript, the only files AgentSurf can upload, and its file, mail, messaging and password tools are
+  cut down (`denied()` in `autoapply.py`). That isn't a wall: it can still run programs. For one, start the run as a separate
   user that can't read your files, or use Claude Code's sandbox with `autoapply.py` outside it (on Ubuntu that needs an
   AppArmor profile for `bwrap`, set up by an administrator).
 

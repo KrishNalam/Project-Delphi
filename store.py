@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import threading
 from datetime import date
+from urllib.parse import unquote_plus
 
 from config import PROFILE, ROOT
 from filters import GENERIC, block_term, company_in
@@ -91,19 +92,28 @@ def get_job(job_id):
     return json.loads(rows[0][0]) if rows else None
 
 
+# Of several saved jobs with one link, the one that says most: applied to, then shown, then only seen.
+WEIGHT = "(status in ('submitting', 'unconfirmed', 'submitted', 'manual')) * 2 + (status != 'new')"
+
+
 def job_by_url(url):
     """The saved job for a link, or None. Its id is the hash of the link it was first found under, so a short link
     that find followed, or the same link written differently, is looked up by where it leads."""
-    if job := get_job(job_id(url)):
+    key = link_key(url)
+    job = get_job(job_id(url))
+    # Not when it got that id from a longer link whose job number was dropped then: that's another job.
+    if job and (link_key(job["url"]) == key or _old_id(job["url"]) != job["id"]):
         return job
-    rows = _run("select data from jobs where link_key(json_extract(data, '$.url')) = ? order by status = 'new' limit 1",
-                (link_key(url),))
+    rows = _run("select data from jobs where link_key(json_extract(data, '$.url')) = ? order by " + WEIGHT + " desc limit 1", (key,))
     return json.loads(rows[0][0]) if rows else None
 
 
-def seen_links():
-    """link_key of every job shown before, for the same posting under a link that got another id."""
-    return {link_key(json.loads(data)["url"]) for (data,) in _run("select data from jobs where status != 'new'")}
+def saved_ids():
+    """{link_key: (id, was it shown or applied to before)} of every saved job."""
+    found = {}
+    for id, data, status in _run("select id, data, status from jobs order by " + WEIGHT):
+        found[link_key(json.loads(data)["url"])] = id, status != "new"
+    return found
 
 
 def set_status(job_id, status):
@@ -137,36 +147,71 @@ CSV_FIELDS = ["date", "company", "title", "location", "url", "source", "status"]
 DONE = {"submitted", "manual", "unconfirmed"}
 
 
-# Query parameters that name the job itself (Greenhouse embeds: ?gh_jid=, ?token=), unlike tracking ones (?src=).
-JOB_PARAMS = re.compile(r"^(gh_jid|token|jobid|job_id|jid|jk|reqid|requisitionid)=", re.I)
+# Query parameters that say where a visitor came from or how the page looks. Everything else may name the job: every job
+# site has its own (gh_jid, career_job_req_id, opportunityId, id, ...), so what isn't listed here is kept.
+TRACKING = re.compile(r"^(utm\w*|mc_[ce]id|[fgy]clid|gbraid|wbraid|msclkid|_hs\w+|_ga|gh_src|src|source|referrer|trk\w*"
+                      r"|trackingid|lever-(source|origin|via)\S*|indeed-apply-token|cmpid|jbsrc|intlink|iisn?"
+                      r"|lang|language|locale|previouslocale|mobile|needsredirect|embed|in_iframe|icims|tz|tzname)(=|$)"
+                      r"|^ref(id)?=(?!.*\d{3})", re.I)  # ?ref=linkedin, but ?ref=4711 may be the job
+# What ids were made from before: only these parameters were kept.
+OLD_JOB_PARAMS = re.compile(r"^(gh_jid|token|jobid|job_id|jid|jk|reqid|requisitionid)=", re.I)
 
 
 def canonical(url):
-    """One posting, many links: drop tracking parameters and a trailing /apply or /application."""
-    base, _, query = url.partition("?")
-    keep = sorted(p for p in query.split("&") if JOB_PARAMS.match(p))
-    base = re.sub(r"/(apply|application)$", "", base.rstrip("/"))
-    return base + ("?" + "&".join(keep) if keep else "")
+    """One posting, many links: drop tracking parameters, a trailing /apply or /application, and a #fragment, unless it's
+    a page of its own (#/jobs/12) or has a number in it. Still a working link."""
+    base, _, fragment = url.partition("#")
+    base, _, query = base.partition("?")
+    keep = sorted(p for p in query.split("&") if p and not TRACKING.match(p))
+    if fragment.startswith(":~:") or not re.search(r"^!?/.|\d", fragment):
+        fragment = ""
+    if not fragment:
+        base = re.sub(r"/(apply|application)$", "", base.rstrip("/"))
+    return base + ("?" + "&".join(keep) if keep else "") + ("#" + fragment.rstrip("/") if fragment else "")
+
+
+# Here the path alone names the job (/acme/<id>, /job/Toronto/Intern_R12), so no parameter does.
+PATH_ONLY = re.compile(r"(^|\.)(lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkday(jobs|site)\.com)$")
 
 
 def link_key(url):
     """What two links to one posting have in common. Only for comparing: it isn't a working link. On top of canonical()
-    it ignores http/https, www., the case of the host, and a #fragment, unless that has a number in it: some sites
-    put the job there (/jobs#/8238599003)."""
-    base, mark, fragment = (url or "").strip().partition("#")
-    if mark and re.search(r"\d", fragment) and not fragment.startswith(":~:"):
-        return re.sub(r"^https?://(www\.)?", "", base.rstrip("/"), flags=re.I) + "#" + fragment.strip("/")
-    base = re.sub(r"^https?://(www\.)?", "", canonical(base), flags=re.I)
-    if match := re.match(r"(?:\w+\.)?linkedin\.com/jobs/view/(?:[^/?]*-)?(\d+)$", base, re.I):  # ca.linkedin.com, with a title
-        return f"linkedin.com/jobs/view/{match[1]}"
-    host, slash, path = base.partition("/")
-    return host.lower() + slash + path
+    it knows http/https, www., the case of the host, and the different addresses some job sites have for one posting."""
+    rest = re.sub(r"^https?://(www\.)?", "", canonical((url or "").strip()), flags=re.I)
+    address, mark, query = rest.partition("?")
+    host, slash, path = address.partition("/")
+    host = host.lower()
+    params = {k.lower(): v for k, _, v in (p.partition("=") for p in query.split("#")[0].split("&"))} if mark else {}
+    if (n := params.get("gh_jid", "")).isdigit() or host.endswith("greenhouse.io") and (
+            n := params.get("token", "") or (re.search(r"/jobs/(\d+)", path) or [0, ""])[1]).isdigit():
+        return f"greenhouse.io/{n}"  # one number over all its boards, its embeds and the companies' own pages
+    if host.endswith("linkedin.com") and (match := re.match(r"jobs/view/(?:[^/]*-)?(\d+)$", path)):
+        return f"linkedin.com/{match[1]}"
+    if host.endswith("indeed.com") and params.get("jk"):
+        return f"indeed.com/{params['jk']}"
+    if re.search(r"(^|\.)myworkday(jobs|site)\.com$", host):  # /en-US/..., .../apply/autofillWithResume
+        path = re.sub(r"/apply(/\w+)?$", "", re.sub(r"^[a-z]{2}-[a-z]{2}/", "", path, flags=re.I))
+    if PATH_ONLY.search(host) and re.search(r"\d", path):
+        return f"{host}/{path}"
+    query = "&".join(sorted(re.sub(r"^[^=&]+", lambda m: m[0].lower(), unquote_plus(p)) for p in query.split("&"))) if mark else ""
+    return host + slash + path + mark + query
 
 
 def job_id(url):
-    """The one id a posting has everywhere: in delphi.db, in the sources and when applying. (Made from canonical(), not
-    link_key(), so that the ids of every job seen so far stay the same.)"""
-    return hashlib.sha1(canonical(url).encode()).hexdigest()[:16]
+    """The id a posting gets when it's first seen. Use saved_ids() or job_by_url() to find the one it already has: a job
+    saved earlier, or under another link, keeps its id."""
+    return _hash(canonical(url))
+
+
+def _hash(text):
+    return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
+def _old_id(url):
+    """The id this link had before the parameters that canonical() keeps were kept."""
+    base, _, query = url.partition("?")
+    keep = sorted(p for p in query.split("&") if OLD_JOB_PARAMS.match(p))
+    return _hash(re.sub(r"/(apply|application)$", "", base.rstrip("/")) + ("?" + "&".join(keep) if keep else ""))
 
 
 def _key(company, title):
@@ -181,15 +226,48 @@ def applied_rows(path=None):
         return list(csv.DictReader(f))
 
 
-def already_applied(job, path=None):
-    """The applied.csv row for this job (same URL, or same company + title), else None.
-    A row with no URL stands for every posting from that company."""
+# Places that don't say which city.
+VAGUE_PLACE = re.compile(r"^$|unknown|remote|hybrid|location|various|multiple|^(canada|us|usa|united states|ontario|north america)$", re.I)
+
+
+def _cities(job):
+    places = job.get("locations") or (job.get("location") or "").split(";")
+    return {city.lower() for p in places if not VAGUE_PLACE.search(city := p.split(",")[0].strip())}
+
+
+def _numbers(url):
+    """The job numbers in a link."""
+    return set(re.findall(r"[0-9a-f]{8}-[0-9a-f-]{27}|\d{3,}", link_key(url).partition("/")[2], re.I))
+
+
+def _other_job(job, row):
+    """Same company and title, but surely not the same job: in other cities, and with different numbers on one site."""
+    here, there = _cities(job), _cities(row)
+    mine, theirs = _numbers(job["url"]), _numbers(row["url"])
+    return bool(here and there and not here & there and mine - theirs and theirs - mine
+                and link_key(job["url"]).split("/")[0] == link_key(row["url"]).split("/")[0])
+
+
+def same_job(job, rows):
+    """(row, sure) for the row that is this job, else (None, False). Sure: the same link, or the same company and title in
+    the same city. Not sure: the same company and title, and nothing that tells the two apart. A row with no URL stands
+    for every posting from that company."""
     key, url, company = _key(job["company"], job["title"]), link_key(job["url"]), _key(job["company"], "")
-    for row in applied_rows(path):
-        if row["status"] in DONE and (row["url"].strip() and link_key(row["url"]) == url or _key(row["company"], row["title"]) == key
-                                      or (not row["url"].strip() and _key(row["company"], "") == company)):
-            return row
-    return None
+    for row in rows:
+        if row["url"].strip() and link_key(row["url"]) == url or (
+                not row["url"].strip() and _key(row["company"], "") == company):
+            return row, True
+    titled = [r for r in rows if _key(r["company"], r["title"]) == key and not _other_job(job, r)]
+    for row in titled:
+        if _cities(job) & _cities(row):
+            return row, True
+    return (titled[0], False) if titled else (None, False)
+
+
+def already_applied(job, path=None, sure=False):
+    """The applied.csv row for this job, else None. With `sure`, not one that may be another job of the same name."""
+    row, certain = same_job(job, [r for r in applied_rows(path) if r["status"] in DONE])
+    return row if certain or not sure else None
 
 
 LEGAL = {"inc", "corp", "corporation", "ltd", "limited", "llc", "co", "company", "group", "the", "technologies", "technology"}
@@ -211,17 +289,23 @@ def similar(job, path=None):
     return found
 
 
-def refusal(job):
-    """Why this job must not be applied to, else None."""
+def refusal(job, sure=False):
+    """Why this job must not be applied to, else None. With `sure`, without what may be another job of the same name: the
+    form's own link can still tell them apart."""
     if name := company_in(job, PROFILE.get("never_apply")):
         return f"never apply to {name} (profile.yaml)"
     if name := company_in(job, PROFILE.get("apply_yourself")):
         return f"the user applies to {name} themselves (profile.yaml)"
     if unconfirmed(job):
         return "Submit was already pressed once and never confirmed"
-    if row := already_applied(job):
+    if row := already_applied(job, sure=True):
         return f"already applied on {row['date']} ({row['status']})"
+    if not sure and (row := already_applied(job)):
+        return f"{MAYBE} on {row['date']}: same company and title, and nothing tells them apart"
     return None
+
+
+MAYBE = "may be the same job as the one applied to"  # for the user to decide
 
 
 def _drop_unconfirmed(job, path, status=None):
@@ -234,22 +318,22 @@ def _drop_unconfirmed(job, path, status=None):
     names = rows[0] if rows else []
     if not {"url", "status", "company", "title"} <= set(names):
         return False
-    at = {name: names.index(name) for name in names}
-    for i, row in enumerate(rows[1:], 1):
-        if (len(row) == len(names) and row[at["status"]] == "unconfirmed"
-                and (link_key(row[at["url"]]) == link_key(job["url"])
-                     or _key(row[at["company"]], row[at["title"]]) == _key(job["company"], job["title"]))):
-            if status:
-                row[at["status"]] = status
-            else:
-                del rows[i]
-            new = path.with_name(path.name + ".new")
-            with open(new, "w", newline="") as f:
-                csv.writer(f).writerows(rows)
-            shutil.copymode(path, new)
-            os.replace(new, path)
-            return True
-    return False
+    waiting = [(i, dict(zip(names, row))) for i, row in enumerate(rows) if i and len(row) == len(names)]
+    waiting = [(i, row) for i, row in waiting if row["status"] == "unconfirmed"]
+    found, _ = same_job(job, [row for _, row in waiting])
+    if not found:
+        return False
+    i = next(i for i, row in waiting if row is found)
+    if status:
+        rows[i][names.index("status")] = status
+    else:
+        del rows[i]
+    new = path.with_name(path.name + ".new")
+    with open(new, "w", newline="") as f:
+        csv.writer(f).writerows(rows)
+    shutil.copymode(path, new)
+    os.replace(new, path)
+    return True
 
 
 def log_application(job, status, path=None):
@@ -278,8 +362,15 @@ def submitting(job, form_url=None):
     whether it went through, so it's on record as unconfirmed until log_application() says it did or not_sent() says it
     didn't, even if we crash in between. `form_url`: the form's own address, when it isn't the job's."""
     with records():
-        if why := refusal(job) or (form_url and refusal({**job, "url": form_url})):
+        if why := refusal(job):
             return why
+        if form_url:  # whose form it is counts, and a job number in it. An address like /apply is every job's.
+            form = {**job, "url": form_url}
+            if name := company_in(form, [*(PROFILE.get("never_apply") or []), *(PROFILE.get("apply_yourself") or [])]):
+                return f"never apply to {name} (profile.yaml)"
+            if _numbers(form_url) and (row := next((r for r in applied_rows() if r["status"] in DONE
+                                                    and link_key(r["url"]) == link_key(form_url)), None)):
+                return f"already applied on {row['date']} ({row['status']})"
         save_job({k: v for k, v in job.items() if k not in FORM_ONLY})
         set_status(job["id"], "submitting")
         log_application(job, "unconfirmed")
@@ -295,5 +386,6 @@ def not_sent(job):
 
 def unconfirmed(job):
     """Was Submit pressed for this job without us ever learning whether it went through?"""
-    row = already_applied(job)
-    return row["status"] == "unconfirmed" if row else job_status(job["id"]) == "submitting"
+    if row := already_applied(job, sure=True):
+        return row["status"] == "unconfirmed"
+    return job_status(job["id"]) in ("submitting", "unconfirmed")
