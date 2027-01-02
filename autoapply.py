@@ -41,7 +41,7 @@ import workday
 from config import CODE, FROM_DOTENV, PROFILE, ROOT, env
 from store import (MAYBE, already_applied, job_by_url, link_key, log_application, not_sent, refusal, save_job, set_status,
                    similar, submitting, unconfirmed)
-from web import company_names, describe, direct_url, fetch, final_url, sign_in
+from web import OTHER_ADDRESS, company_names, describe, direct_url, fetch, final_url, sign_in
 
 log = logging.getLogger("apply")
 LOCK = ROOT / "jobs/automation/lock"
@@ -320,13 +320,15 @@ def refused(job, url, why):
 
 
 def signin(page, url):
-    """Sign in on `page` with ygg, or mark the job "Needs sign-in: HOST" and carry on."""
+    """Sign in on `page` with ygg, or mark the job "Needs sign-in: HOST" and carry on. Without a login for the address
+    applications use, it's the user's: "Needs: you, HOST wants another email address"."""
     host, problem = sign_in(page)
     if not problem:
         print(f"SIGNED IN to {host}. Go on in AgentSurf with engine('mine').")
         return 0
-    joblist.set_status(url, f"Needs sign-in: {host}")
-    print(f"NOT SIGNED IN to {host}: {problem}\nThe row now says 'Needs sign-in: {host}'. Go on with the next job.")
+    status = f"Needs: you, {host} {problem}" if problem == OTHER_ADDRESS else f"Needs sign-in: {host}"
+    joblist.set_status(url, status)
+    print(f"NOT SIGNED IN to {host}: {problem}\nThe row now says '{status}'. Go on with the next job.")
     return 1
 
 

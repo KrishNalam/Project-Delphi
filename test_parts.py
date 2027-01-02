@@ -793,12 +793,41 @@ def test_sign_in():
     # no ygg at all
     (BIN / "ygg").unlink()
     assert quiet(autoapply.signin, page, LINK)[0] == 1
-    # Several accounts: the one applications are made with. And a sign-in that works leaves the row alone.
-    program("ygg", YGG.replace("ANSWER", '''answer = ({"status": "signed_in"} if asked.get("account") == "ada@example.com" else
-                  {"status": "error", "code": "ambiguous_account", "message": "Several accounts."})'''))
-    listing(LINK)
-    code, said = quiet(autoapply.signin, page, LINK)
-    assert code == 0 and "SIGNED IN to login.acme.example" in said and status_of(LINK) == "Not applied", said
+
+
+def test_sign_in_only_with_the_address_of_applications():
+    """ygg takes whatever single login a site has when it isn't told which. So it's told, every time."""
+    clean()
+    os.environ["SURF_LOG"] = str(testenv.DATA / "surf.log")
+    program("agentsurf", SURF)
+    used = testenv.DATA / "signed-in-as"
+
+    def signin(*logins):  # [(user name, title)] saved for the site; answers as ygg 0.2 does
+        used.unlink(missing_ok=True)
+        program("ygg", YGG.replace("ANSWER", f"""want = asked.get("account", "").lower()
+        fits = [u for u, title in {list(logins)!r} if want in ("", u.lower(), title.lower())]
+        answer = ({{"status": "signed_in", "account": fits[0]}} if len(fits) == 1 else
+                  {{"status": "error", "code": "ambiguous_account" if fits else "no_entry", "message": "..."}})
+        if len(fits) == 1: open({str(used)!r}, "w").write(fits[0])"""))
+        listing(LINK)
+        code, said = quiet(autoapply.signin, "https://acme.example/login", LINK)
+        return code, said, used.read_text() if used.exists() else None
+    ours, other = ("Ada@example.com", "Acme"), ("ada.school@example.com", "Acme (school)")
+    for logins in ([ours], [ours, other], [other, ours]):  # and a sign-in that works leaves the row alone
+        code, said, account = signin(*logins)
+        assert code == 0 and "SIGNED IN to login.acme.example" in said and account == ours[0], (logins, said)
+        assert status_of(LINK) == "Not applied"
+    for logins in ([other], [other, ("ada.old@example.com", "Acme (old)")], []):
+        code, said, account = signin(*logins)
+        assert code == 1 and account is None and "NOT SIGNED IN" in said, (logins, said, account)
+        assert status_of(LINK).startswith("Needs: you, login.acme.example wants another email address"), status_of(LINK)
+    # A login whose title is our address but whose user name isn't: not taken for a sign-in of ours.
+    assert signin((other[0], "ada@example.com"))[0] == 1 and "wants another email address" in status_of(LINK)
+    saved = PROFILE.pop("email")
+    try:
+        assert signin(other)[0] == 1 and not used.exists()  # no address to go by: nobody is signed in
+    finally:
+        PROFILE["email"] = saved
 
 
 def test_linkedin_through_agentsurf():
