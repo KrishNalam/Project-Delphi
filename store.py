@@ -1,5 +1,7 @@
 """Local state: SQLite for jobs we've seen and settings, applied.csv for the application log."""
+import contextlib
 import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -9,10 +11,12 @@ import sqlite3
 import threading
 from datetime import date
 
-from config import ROOT
+from config import PROFILE, ROOT
+from filters import GENERIC, block_term, company_in
 
 def open_db(path):
-    db = sqlite3.connect(path, check_same_thread=False)
+    db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    db.create_function("link_key", 1, lambda url: link_key(url))
     db.executescript("""
     create table if not exists jobs (id text primary key, data text, status text default 'new',
                                      seen_at text default current_timestamp);
@@ -26,6 +30,25 @@ def open_db(path):
 
 DB = open_db(ROOT / "delphi.db")
 LOCK = threading.RLock()  # the digest runs in a worker thread while Telegram handlers use the same connection
+_locked = False
+
+
+@contextlib.contextmanager
+def records():
+    """Hold this to check the records and change them in one step: one thread of one process at a time. Every form is
+    filled by its own process, so without it two could both see "not applied yet"."""
+    global _locked
+    with LOCK:
+        if _locked:  # already ours, further up
+            yield
+            return
+        with open(ROOT / "applied.csv.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            _locked = True
+            try:
+                yield
+            finally:
+                _locked = False  # closing the file lets go of it
 # auto_min: digest picks scoring at least this get applied to without a tap (None = off).
 DEFAULTS = {"countries": ["canada", "usa"], "count": 8, "paused": False, "last_digest": "", "workday_accounts": [],
             "auto_min": None, "source_counts": {},
@@ -70,12 +93,17 @@ def get_job(job_id):
 
 def job_by_url(url):
     """The saved job for a link, or None. Its id is the hash of the link it was first found under, so a short link
-    that find followed is looked up by where it led."""
+    that find followed, or the same link written differently, is looked up by where it leads."""
     if job := get_job(job_id(url)):
         return job
-    rows = _run("select data from jobs where json_extract(data, '$.url') in (?, ?) order by status = 'new' limit 1",
-                (url, canonical(url)))
+    rows = _run("select data from jobs where link_key(json_extract(data, '$.url')) = ? order by status = 'new' limit 1",
+                (link_key(url),))
     return json.loads(rows[0][0]) if rows else None
+
+
+def seen_links():
+    """link_key of every job shown before, for the same posting under a link that got another id."""
+    return {link_key(json.loads(data)["url"]) for (data,) in _run("select data from jobs where status != 'new'")}
 
 
 def set_status(job_id, status):
@@ -121,8 +149,23 @@ def canonical(url):
     return base + ("?" + "&".join(keep) if keep else "")
 
 
+def link_key(url):
+    """What two links to one posting have in common. Only for comparing: it isn't a working link. On top of canonical()
+    it ignores http/https, www., the case of the host, and a #fragment, unless that has a number in it: some sites
+    put the job there (/jobs#/8238599003)."""
+    base, mark, fragment = (url or "").strip().partition("#")
+    if mark and re.search(r"\d", fragment) and not fragment.startswith(":~:"):
+        return re.sub(r"^https?://(www\.)?", "", base.rstrip("/"), flags=re.I) + "#" + fragment.strip("/")
+    base = re.sub(r"^https?://(www\.)?", "", canonical(base), flags=re.I)
+    if match := re.match(r"(?:\w+\.)?linkedin\.com/jobs/view/(?:[^/?]*-)?(\d+)$", base, re.I):  # ca.linkedin.com, with a title
+        return f"linkedin.com/jobs/view/{match[1]}"
+    host, slash, path = base.partition("/")
+    return host.lower() + slash + path
+
+
 def job_id(url):
-    """The one id a posting has everywhere: in delphi.db, in the sources and when applying."""
+    """The one id a posting has everywhere: in delphi.db, in the sources and when applying. (Made from canonical(), not
+    link_key(), so that the ids of every job seen so far stay the same.)"""
     return hashlib.sha1(canonical(url).encode()).hexdigest()[:16]
 
 
@@ -141,11 +184,43 @@ def applied_rows(path=None):
 def already_applied(job, path=None):
     """The applied.csv row for this job (same URL, or same company + title), else None.
     A row with no URL stands for every posting from that company."""
-    key, url, company = _key(job["company"], job["title"]), canonical(job["url"]), _key(job["company"], "")
+    key, url, company = _key(job["company"], job["title"]), link_key(job["url"]), _key(job["company"], "")
     for row in applied_rows(path):
-        if row["status"] in DONE and (canonical(row["url"]) == url or _key(row["company"], row["title"]) == key
+        if row["status"] in DONE and (row["url"].strip() and link_key(row["url"]) == url or _key(row["company"], row["title"]) == key
                                       or (not row["url"].strip() and _key(row["company"], "") == company)):
             return row
+    return None
+
+
+LEGAL = {"inc", "corp", "corporation", "ltd", "limited", "llc", "co", "company", "group", "the", "technologies", "technology"}
+
+
+def similar(job, path=None):
+    """Rows of applied.csv that may be this same job under another link and name: the same company, and at least half
+    of the title's telling words ("intern" and "summer" aren't) in common, or none to tell them apart by."""
+    def telling(title):
+        return set(block_term(title).split()) - GENERIC
+
+    company, title = set(block_term(job["company"]).split()) - LEGAL, telling(job["title"])
+    found = []
+    for row in applied_rows(path):
+        theirs, other = set(block_term(row["company"]).split()) - LEGAL, telling(row["title"])
+        if row["status"] in DONE and company and theirs and (company <= theirs or theirs <= company) and (
+                not title or not other or 2 * len(title & other) >= min(len(title), len(other))):
+            found.append(row)
+    return found
+
+
+def refusal(job):
+    """Why this job must not be applied to, else None."""
+    if name := company_in(job, PROFILE.get("never_apply")):
+        return f"never apply to {name} (profile.yaml)"
+    if name := company_in(job, PROFILE.get("apply_yourself")):
+        return f"the user applies to {name} themselves (profile.yaml)"
+    if unconfirmed(job):
+        return "Submit was already pressed once and never confirmed"
+    if row := already_applied(job):
+        return f"already applied on {row['date']} ({row['status']})"
     return None
 
 
@@ -162,7 +237,7 @@ def _drop_unconfirmed(job, path, status=None):
     at = {name: names.index(name) for name in names}
     for i, row in enumerate(rows[1:], 1):
         if (len(row) == len(names) and row[at["status"]] == "unconfirmed"
-                and (canonical(row[at["url"]]) == canonical(job["url"])
+                and (link_key(row[at["url"]]) == link_key(job["url"])
                      or _key(row[at["company"]], row[at["title"]]) == _key(job["company"], job["title"]))):
             if status:
                 row[at["status"]] = status
@@ -180,31 +255,42 @@ def _drop_unconfirmed(job, path, status=None):
 def log_application(job, status, path=None):
     """Add the job's row, or settle the unconfirmed one it already has."""
     path = path or APPLIED_CSV
-    if status != "unconfirmed" and _drop_unconfirmed(job, path, status):
-        return
-    new = not path.exists()
-    with open(path, "a", newline="") as f:
-        writer = csv.DictWriter(f, CSV_FIELDS)
-        if new:
-            writer.writeheader()
-        writer.writerow({"date": date.today().isoformat(), "company": job["company"], "title": job["title"],
-                         "location": "; ".join(job.get("locations") or []), "url": job["url"],
-                         "source": job.get("source", ""), "status": status})
+    with records():
+        if status != "unconfirmed" and _drop_unconfirmed(job, path, status):
+            return
+        new = not path.exists()
+        with open(path, "a", newline="") as f:
+            writer = csv.DictWriter(f, CSV_FIELDS)
+            if new:
+                writer.writeheader()
+            writer.writerow({"date": date.today().isoformat(), "company": job["company"], "title": job["title"],
+                             "location": "; ".join(job.get("locations") or []), "url": job["url"],
+                             "source": job.get("source", ""), "status": status})
 
 
-def submitting(job):
-    """Call right before Submit is pressed. From here on nobody can tell whether it went through, so it's on record as
-    unconfirmed until log_application() says it did or not_sent() says it didn't, even if we crash in between."""
-    save_job({k: v for k, v in job.items() if k not in ("cover_letter", "posting", "fills")})  # the form's, not the job's
-    set_status(job["id"], "submitting")
-    if not already_applied(job):
+# What filling a form adds to a job. It belongs to the form, not in the database.
+FORM_ONLY = ("cover_letter", "posting", "fills", "seen_as", "resume", "refused")
+
+
+def submitting(job, form_url=None):
+    """Call right before Submit is pressed, and press it only if this returns None: else it returns why not. The check
+    and the record are one locked step, so of two forms for one job only one is ever sent. From here on nobody can tell
+    whether it went through, so it's on record as unconfirmed until log_application() says it did or not_sent() says it
+    didn't, even if we crash in between. `form_url`: the form's own address, when it isn't the job's."""
+    with records():
+        if why := refusal(job) or (form_url and refusal({**job, "url": form_url})):
+            return why
+        save_job({k: v for k, v in job.items() if k not in FORM_ONLY})
+        set_status(job["id"], "submitting")
         log_application(job, "unconfirmed")
+        return None
 
 
 def not_sent(job):
     """The site itself showed that nothing was sent (a rejected field, a CAPTCHA, a code to enter first)."""
-    _drop_unconfirmed(job, APPLIED_CSV)
-    set_status(job["id"], "failed")
+    with records():
+        _drop_unconfirmed(job, APPLIED_CSV)
+        set_status(job["id"], "failed")
 
 
 def unconfirmed(job):

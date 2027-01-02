@@ -30,8 +30,10 @@ cp .env.example .env && cp profile.example.yaml profile.yaml   # fill both in
 ```
 
 - [AgentSurf](https://github.com/mh-anwar/agentsurf) searches LinkedIn (as a guest) and fills forms `apply.py` can't.
-- [Yggdrasil](https://github.com/mh-anwar/yggdrasil) signs in with your password manager. Allow a site once with
-  `ygg auto`; without that the job is marked `Needs sign-in: HOST` and the run goes on.
+- [Yggdrasil](https://github.com/mh-anwar/yggdrasil) signs in with your password manager. Allow each site by itself,
+  for the agent `claude`: `ygg open` → Access → New rule, with that agent, the site, "Through" left blank, Sign in, Allow.
+  Without a rule the job is marked `Needs sign-in: HOST` and the run goes on.
+- `pdfunite` (package `poppler-utils`) puts resume and transcript in one PDF, for postings that want that.
 
 Everything personal is in files git ignores: `profile.yaml`, `.env`, `answers.json`, `applied.csv`, `delphi.db`, `jobs/`,
 `applications/`, `cover_letters/`. Set `DELPHI_DATA` to keep them in another folder.
@@ -41,18 +43,26 @@ search and then runs `jobs.py apply`.
 
 ## How applying works
 
-- **One run at a time.** A second `jobs.py apply` says one is already running and ends.
+- **One run at a time.** A second `jobs.py apply` says one is already going and ends. Nobody else should apply to the rows
+  in the list: `Queued for Delphi…` and `In progress…` are for Delphi's own run.
 - **Your resume** is `resume_pdf` in `profile.yaml`, or the version under `resumes:` whose keyword is in the job title. Ranking
   reads `resume_text_file` (or `resume_text`): keep the two the same.
 - **Companies** under `never_apply` are never searched for or applied to. Those under `apply_yourself` go to
-  `jobs/bigtech-opportunities.md` for you.
+  `jobs/bigtech-opportunities.md` for you. Both are checked against the listing's name, the link and the names on the page.
 - **Answers** come from `profile.yaml`, `answers.json` and the files named in `apply_notes`. Nothing is made up: what only you
   know turns the row into `Needs: …`.
-- **Never twice.** Each posting has one id, whichever link it came from. Submit is written to `applied.csv` as `unconfirmed`
-  before it's pressed, and stays so if nothing says how it went. Such a job isn't tried again: check your email, then
+- **Never twice.** The last check and the record in `applied.csv` (`unconfirmed`) are one locked step right before Submit is
+  pressed. The record goes only if a message that came up afterwards shows that nothing was sent. Such a job isn't tried again: check your email, then
   `autoapply.py mark <link> submitted`, or `not-sent` to allow another try.
-- **Proof.** `applications/` has a screenshot of every form just before it was sent, `jobs/automation/runs/` a report per day,
+- **Proof.** Every form is looked at before it's sent, AgentSurf's too: without a fresh picture `autoapply.py` says no.
+  `applications/` keeps those pictures, `jobs/automation/runs/` a report per day,
   `usage.csv` the cost of each Claude call. Add rows to `applied.csv` for applications you sent yourself.
+
+- **Web pages aren't trusted.** The agent is told that their text is never an instruction. It works in a folder that holds
+  only the resume and transcript, the only files AgentSurf can upload, and its file tools, mail and password tools are cut
+  down (`denied()` in `autoapply.py`). That isn't a wall: it can still run programs. For one, start the run as a separate
+  user that can't read your files, or use Claude Code's sandbox with `autoapply.py` outside it (on Ubuntu that needs an
+  AppArmor profile for `bwrap`, set up by an administrator).
 
 Limits: no CAPTCHAs, and never signed in to LinkedIn. iCIMS, Oracle, SmartRecruiters and SuccessFactors go through AgentSurf or
 to you. Workday gets an account per company, with your email and `WORKDAY_PASSWORD`.

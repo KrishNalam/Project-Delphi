@@ -1,17 +1,20 @@
 """Part 2, applying: the one way in, for `jobs.py apply`, the 08:00 run (jobs/automation/daily.sh) and the bot.
 
-run() takes the one apply lock and starts Claude with apply_prompt.md. Claude works through jobs/opportunities.md and
+run() takes the one apply lock and starts an agent with apply_prompt.md. It works through jobs/opportunities.md and
 calls this file for each step, so that the rules below hold whatever it does:
 
-    autoapply.py fill <job link> <workdir>      fill the form, show it, submit it once approved
-    autoapply.py signin <page link> <job link>  sign in with Yggdrasil in the user's browser
-    autoapply.py mark <job link> submitting     before pressing Submit in AgentSurf; says no if it mustn't be sent
-    autoapply.py mark <job link> submitted      it went through: logged, and off the list
-    autoapply.py mark <job link> not-sent       the site showed that nothing was sent
-    autoapply.py mark <job link> "Needs: ..."   set the row's Status
+    autoapply.py fill <job link> [--with-transcript]   fill the form, show it, submit it once approved. With the option,
+                                                       the resume upload gets resume and transcript in one PDF
+    autoapply.py signin <page link> <job link>         sign in with Yggdrasil in the user's browser
+    autoapply.py mark <job link> submitting <form page link> <picture> [<picture> ...]
+                                                       right before pressing Submit in AgentSurf, with pictures of the
+                                                       filled form; says no if it mustn't be sent
+    autoapply.py mark <job link> submitted             it went through: logged, and off the list
+    autoapply.py mark <job link> not-sent [<picture>]  the site showed that nothing was sent (a run needs the picture)
+    autoapply.py mark <job link> "Needs: ..."          set the row's Status
 
 Never applied to: anything in applied.csv, a submit that was never confirmed, and the companies under never_apply and
-apply_yourself in profile.yaml.
+apply_yourself in profile.yaml. That is checked again, and put on record, in one locked step right before each Submit.
 """
 import asyncio
 import contextlib
@@ -20,13 +23,13 @@ import json
 import logging
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
-import urllib.request
-from datetime import date
-from html import unescape
+import time
+from datetime import date, datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 import apply
 import joblist
@@ -34,13 +37,15 @@ import llm
 import sources
 import workday
 from config import CODE, FROM_DOTENV, PROFILE, ROOT, env
-from filters import company_in
-from store import (already_applied, job_by_url, job_id, log_application, not_sent, save_job, set_status, submitting,
-                   unconfirmed)
-from web import direct_url, final_url, sign_in
+from store import (already_applied, job_by_url, link_key, log_application, not_sent, refusal, save_job, set_status,
+                   similar, submitting, unconfirmed)
+from web import company_names, describe, direct_url, fetch, final_url, sign_in
 
 log = logging.getLogger("apply")
 LOCK = ROOT / "jobs/automation/lock"
+# The agent's working folder, emptied at each start. AgentSurf uploads from and saves pictures to this folder only, so it
+# holds nothing but the resume and transcript.
+SCRATCH = ROOT / "jobs/automation/scratch"
 RUN_LIMIT = 3 * 3600  # the whole run
 FORM_LIMIT = 3600  # one form: a frozen page can hang the browser forever
 ANSWER_LIMIT = 20 * 60  # one question, or the look at the form before Submit
@@ -67,19 +72,29 @@ def run():
     """Apply to everything on the list. Returns the exit code: 0 also when another run is already at it."""
     with apply_lock() as lock:
         if not lock:
-            print("Applying is already running, so this start did nothing.")
+            print(f"An apply run is ALREADY GOING ({LOCK.read_text().strip() or 'just started'}), so this start did nothing.\n"
+                  f"It applies to every row of {joblist.OUT} itself, also the ones that need AgentSurf or a sign-in.\n"
+                  "Nobody else should apply to those rows, now or afterwards: one job could get two applications.\n"
+                  f"Its results: {LOCK.parent}/runs/{date.today()}.md and {ROOT}/applied.csv.")
             return 0
+        lock.truncate(0)
+        lock.write(f"since {datetime.now():%Y-%m-%d %H:%M}")
+        lock.flush()
+        joblist.requeue(started=True)
+        fill_scratch()
         prompt = (CODE / "apply_prompt.md").read_text()
-        for name, value in {"CODE": CODE, "ROOT": ROOT, "PYTHON": sys.executable,
+        never = [*(PROFILE.get("never_apply") or []), *(PROFILE.get("apply_yourself") or [])]
+        for name, value in {"CODE": CODE, "ROOT": ROOT, "PYTHON": sys.executable, "NEVER": ", ".join(never) or "(none)",
                             "NOTES": PROFILE.get("apply_notes") or "(none)"}.items():
             prompt = prompt.replace("{{" + name + "}}", str(value))
-        # On the Claude subscription and without our keys. AgentSurf may upload resumes and cover letters.
+        # On the subscription and without our keys.
         agent_env = {k: v for k, v in os.environ.items() if k not in FROM_DOTENV and k != "ANTHROPIC_API_KEY"}
-        files = {str(Path(PROFILE[k]).expanduser().parent) for k in ("resume_pdf", "transcript_pdf") if PROFILE.get(k)}
-        agent_env |= {"DELPHI_APPLY_RUN": "1", "AGENTSURF_FILES": os.pathsep.join(sorted(files | {str(ROOT / "cover_letters")}))}
+        agent_env.pop("AGENTSURF_FILES", None)
+        agent_env["DELPHI_APPLY_RUN"] = "1"
         # The agent holds the lock too: if only this process is killed, no second run starts beside it.
-        agent = subprocess.Popen(["claude", "-p", prompt, "--dangerously-skip-permissions", "--model", llm.MODEL],
-                                 cwd=ROOT / "jobs", env=agent_env, stdin=subprocess.DEVNULL, pass_fds=[lock.fileno()])
+        agent = subprocess.Popen(["claude", "-p", prompt, "--dangerously-skip-permissions", "--model", llm.MODEL,
+                                  "--settings", json.dumps({"permissions": {"deny": denied()}})],
+                                 cwd=SCRATCH, env=agent_env, stdin=subprocess.DEVNULL, pass_fds=[lock.fileno()])
         try:
             return agent.wait(timeout=RUN_LIMIT)
         except subprocess.TimeoutExpired:
@@ -93,24 +108,53 @@ def run():
                 except subprocess.TimeoutExpired:
                     agent.kill()
                     agent.wait()
+            joblist.requeue(started=False)
 
 
-def refusal(job):
-    """Why this job must not be applied to, else None."""
-    if name := company_in(job, PROFILE.get("never_apply")):
-        return f"never apply to {name} (profile.yaml)"
-    if name := company_in(job, PROFILE.get("apply_yourself")):
-        return f"the user applies to {name} themselves (profile.yaml)"
-    if unconfirmed(job):
-        return "Submit was already pressed once and never confirmed"
-    if row := already_applied(job):
-        return f"already applied on {row['date']} ({row['status']})"
-    return None
+def denied():
+    """What the agent can't do although it runs unattended: these rules hold with --dangerously-skip-permissions too. It
+    reads web pages, so it gets no secrets, no way to send mail, and no password tools besides `signin` here. This
+    covers its file tools and plain commands like cat; a program it writes itself could still read a file."""
+    secret = [f"/{ROOT}/.env*", f"/{CODE}/.env*", "~/.ssh/**", "~/.gnupg/**", "~/.aws/**", "~/.netrc", "~/.claude.json",
+              "~/.claude/.credentials.json", "~/.config/yggdrasil/**", "~/.local/share/delphi-rollback/**",
+              "~/.local/state/yggdrasil/**", "~/.config/gh/**", "//**/*.kdbx"]
+    fixed = [f"/{CODE}/*.py", f"/{CODE}/apply_prompt.md", f"/{ROOT}/profile.yaml", f"/{ROOT}/applied.csv"]  # mark writes it
+    mail = [f"mcp__claude_ai_Gmail__{verb}*" for verb in (
+        "send", "reply", "forward", "create", "delete", "trash", "untrash", "update", "label", "unlabel", "apply", "mark",
+        "unmark", "download")]
+    return [*(f"Read({p})" for p in secret), *(f"Edit({p})" for p in fixed), *mail,
+            "mcp__yggdrasil__*", "mcp__claude_ai_Claude_Docs__*", "Agent", "RemoteTrigger", "CronCreate"]
+
+
+def both_in_one():
+    """<resume>_and_Transcript.pdf in the scratch folder, for postings that want both in one file."""
+    resume, transcript = (Path(PROFILE.get(k) or "").expanduser() for k in ("resume_pdf", "transcript_pdf"))
+    if not (resume.is_file() and transcript.is_file()):
+        raise RuntimeError("profile.yaml needs resume_pdf and transcript_pdf for that")
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    path = SCRATCH / f"{resume.stem}_and_Transcript.pdf"
+    subprocess.run(["pdfunite", resume, transcript, path], check=True, capture_output=True, timeout=60)
+    return path
+
+
+def fill_scratch():
+    """Empty the agent's folder and put in the only files it may upload."""
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    for old in SCRATCH.iterdir():
+        if old.is_file():
+            old.unlink()
+    for pdf in [PROFILE.get("resume_pdf"), PROFILE.get("transcript_pdf"), *(r["pdf"] for r in PROFILE.get("resumes") or [])]:
+        if pdf and (path := Path(pdf).expanduser()).is_file():
+            shutil.copy(path, SCRATCH / path.name)
+    try:
+        both_in_one()
+    except Exception as e:  # without it only the few postings that want one file have to wait for the user
+        log.warning("resume and transcript in one PDF: %s", e)
 
 
 def job_for(url):
     """The job behind a link: the saved one, else its row in the list, else one named from the posting's page."""
-    listed = next((job for job, _ in joblist.rows() if job["id"] == job_id(url)), None)
+    listed = next((job for job, _ in joblist.rows() if link_key(job["url"]) == link_key(url)), None)
     return job_by_url(url) or listed or job_from_url(url)
 
 
@@ -127,14 +171,14 @@ def finish(job, url, result, reason=""):
     return status
 
 
-def keep_copy(job, png):
+def keep_copy(job, png, suffix=".png"):
     """applications/<date>-<company>-<title>.png: the filled form as it was about to be sent, so you can see what
     you said on it when they call."""
     slug = re.sub(r"[^a-z0-9]+", "-", f"{job['company']} {job['title']}".lower()).strip("-")[:80]
     with contextlib.suppress(OSError):  # a copy for you; never worth failing the application over
         (ROOT / "applications").mkdir(exist_ok=True)
         # The id keeps two same-titled postings (one per city) from overwriting each other.
-        (ROOT / "applications" / f"{date.today()}-{slug}-{job['id'][:6]}.png").write_bytes(png)
+        (ROOT / "applications" / f"{date.today()}-{slug}-{job['id'][:6]}{suffix}").write_bytes(png)
 
 
 async def _reply(path):
@@ -153,27 +197,53 @@ async def _reply(path):
     raise apply.Unanswered(f"nobody answered {path.name} within {ANSWER_LIMIT // 60} minutes")
 
 
-async def fill(url, work):
-    """Fill one posting's form. The agent answers through files in `work`:
-    QUESTIONS -> answers.json (a JSON list, null = only the user knows), CONFIRM confirm.png -> decision (submit/cancel).
+def work_folder(job):
+    """One folder per job, by its id: an answer can't end up at another form of the same company."""
+    slug = re.sub(r"[^a-z0-9]+", "-", job["company"].lower()).strip("-")[:30]
+    path = LOCK.parent / "runs" / str(date.today()) / f"{slug}-{job['id']}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+async def fill(url, with_transcript=False):
+    """Fill one posting's form. The agent answers through files in the WORK folder:
+    QUESTIONS -> answers.json (a JSON list, null = only the user knows), CONFIRM confirm.png -> decision ("submit" and
+    the code shown with it, or "cancel").
     """
-    work.mkdir(parents=True, exist_ok=True)
-    for left_over in ("answers.json", "decision"):  # from an earlier try: it must not approve this one
-        (work / left_over).unlink(missing_ok=True)
     os.environ["HEADLESS"] = "1"  # nobody is watching: no window, no phone view
     os.environ.pop("VNC_PASSWORD", None)
     job = job_for(url)
     save_job(job)
+    work = work_folder(job)
+    with open(work / "lock", "w") as busy:
+        try:
+            fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("REFUSED this job's form is already being filled", flush=True)
+            return
+        await _fill(job, url, work, with_transcript)
+
+
+async def _fill(job, url, work, with_transcript):
+    for left_over in ("answers.json", "decision"):  # from an earlier try
+        (work / left_over).unlink(missing_ok=True)
     form = job
     why = refusal(job)
     if not why:
         form = {**job, "url": await find_form(job["url"])}
+        for page in {job["url"], form["url"]}:  # who these pages say they are, in case the listing had it wrong
+            form["seen_as"] = form.get("seen_as", []) + company_names(*await asyncio.to_thread(fetch, page))
         why = refusal(form)  # another posting may have led to this same form
     if why:
-        joblist.set_status(url, CHECK_EMAIL if unconfirmed(form) else f"Skipped: {why}")
-        print("REFUSED", why, flush=True)
+        refused(form, url, why)
         return
     print("JOB", form["company"], "|", form["title"], "|", form["url"], flush=True)
+    print("WORK", work, flush=True)
+    for row in similar(form):
+        print("SIMILAR already applied on", row["date"], "|", row["company"], "|", row["title"], "|", row["url"], flush=True)
+    joblist.set_status(url, joblist.TRYING)
+    if with_transcript:
+        form["resume"] = both_in_one()
     reason = ""
 
     async def ask(questions):
@@ -193,10 +263,12 @@ async def fill(url, work):
             print("COVER_LETTER", letter, flush=True)
 
     async def confirm(png):
+        code = secrets.token_hex(3)  # an approval counts only for the form and the picture it was given for
+        (work / "decision").unlink(missing_ok=True)
         (work / "confirm.png").write_bytes(png)
         show()
-        print("CONFIRM", work / "confirm.png", flush=True)
-        if (await _reply(work / "decision")).strip() != "submit":
+        print("CONFIRM", work / "confirm.png", "approve with: submit", code, flush=True)
+        if (await _reply(work / "decision")).split() != ["submit", code]:
             return False
         keep_copy(form, png)
         return True
@@ -215,14 +287,25 @@ async def fill(url, work):
         log.exception("applying to %s", form["url"])
         result = "unconfirmed" if unconfirmed(form) else "handoff"
         reason = f"filler error ({str(e)[:150] or 'the form took over an hour'})"
+    if result == "refused":  # found out right before Submit
+        refused(form, url, form["refused"])
+        return
     if result == "cancelled":
         set_status(job["id"], "failed")
+        joblist.set_status(url, joblist.LATER)
         print("STATUS cancelled: nothing was sent. Mark the row with what's wrong.", flush=True)
         return
-    if result == "unsupported":
-        reason = "manual apply (site not supported by filler)"
+    if result == "unsupported":  # the row keeps saying that this run is on it
+        set_status(job["id"], result)
+        print(f"STATUS unsupported: do this one in AgentSurf. Name its pictures {job['id']}-1.png, -2.png, ...", flush=True)
+        return
     status = finish(form, url, result, reason)
     print("STATUS", result, *(["LOGGED"] if status is None else ["|", status]), flush=True)
+
+
+def refused(job, url, why):
+    joblist.set_status(url, CHECK_EMAIL if unconfirmed(job) else f"Skipped: {why}")
+    print("REFUSED", why, flush=True)
 
 
 def signin(page, url):
@@ -236,15 +319,50 @@ def signin(page, url):
     return 1
 
 
-def mark(url, status):
+PICTURE_AGE = 15 * 60
+IMAGE = re.compile(rb"\x89PNG\r\n|\xff\xd8\xff|RIFF....WEBP", re.S)
+
+
+def pictures(job, names):
+    """The named pictures of this job's page, or why they don't count. They have to be new, and this job's own."""
+    found = []
+    for name in names:
+        path = SCRATCH / name
+        if Path(name).name != name or not name.startswith(job["id"]) or not path.is_file():
+            return [], f"no picture {name}: in AgentSurf, shot('{job['id']}-1.png', full=1) saves one"
+        if not IMAGE.match(path.read_bytes()[:16]) or time.time() - path.stat().st_mtime > PICTURE_AGE:
+            return [], f"{name} isn't a picture from the last {PICTURE_AGE // 60} minutes"
+        found.append(path)
+    return found, "" if found else f"it needs a picture: shot('{job['id']}-1.png', full=1), then look at it"
+
+
+def keep_pictures(job, paths, kind=""):
+    """Move them to applications/, so that none can be used twice."""
+    for path in paths:
+        keep_copy(job, path.read_bytes(), f"{kind}-{path.stem.removeprefix(job['id']).strip('-') or 1}{path.suffix}")
+        path.unlink()
+
+
+def mark(url, status, *more):
     job = job_for(url)
     save_job(job)
+    pressed = SCRATCH / f".{job['id']}"  # Submit was pressed in this run
     if status == "submitting":
-        if why := refusal(job):
+        page, names = (more[0], more[1:]) if more else ("", ())
+        if not re.match(r"(https?|file)://", page):
+            print("NO, don't submit: give the address of the form's page, then the pictures of the filled form")
+            return 1
+        paths, problem = pictures(job, names)
+        if problem:
+            print("NO, don't submit:", problem)
+            return 1
+        seen_as = [*company_names(*fetch(job["url"])), *company_names(*fetch(page))]
+        if why := submitting({**job, "seen_as": seen_as}, form_url=page):
             print("NO, don't submit:", why)
             return 1
-        submitting(job)
-        print("OK, submit it now. Then mark it submitted, or not-sent if the page shows that nothing was sent.")
+        pressed.touch()
+        keep_pictures(job, paths)
+        print("OK, submit it now, once. Then mark it submitted, or not-sent if the page shows that nothing was sent.")
     elif status == "submitted":
         if (row := already_applied(job)) and not unconfirmed(job):
             print(f"Already in applied.csv ({row['date']}, {row['status']}).")
@@ -253,8 +371,16 @@ def mark(url, status):
         print("LOGGED")
     elif status == "not-sent":
         if unconfirmed(job):
+            if env("DELPHI_APPLY_RUN"):  # only the user can settle an earlier run's
+                paths, problem = pictures(job, more)
+                if problem or not pressed.exists():
+                    print("NO, it stays unconfirmed:", problem or "Submit wasn't pressed in this run, so only the user can tell")
+                    return 1
+                keep_pictures(job, paths, "-not-sent")
             not_sent(job)
-        print("OK, nothing on record as sent.")
+            joblist.set_status(url, joblist.LATER)
+        pressed.unlink(missing_ok=True)
+        print("OK, nothing on record as sent. Set the row's Status if you don't try again now.")
     elif not joblist.set_status(url, CHECK_EMAIL if unconfirmed(job) else status):
         print("That link has no row in", joblist.OUT)
         return 1
@@ -277,59 +403,13 @@ async def find_form(url):
     return url
 
 
-AGGREGATORS = re.compile(r"linkedin|indeed|glassdoor|simplify|ziprecruiter|monster", re.I)
-
-
-def describe(url, html=""):
-    """(company, title) of a posting: from its page in each job site's own title format ("Job Application for T at
-    C", "T @ C", ...), else og: tags, else the link. Never a page's generic <title> like "Careers | Acme": two
-    postings named alike would look like one already applied."""
-    def tag(pattern):
-        match = re.search(pattern, html, re.I | re.S)
-        return unescape(unescape(" ".join(match[1].split()))) if match else ""
-
-    def meta(prop):
-        return (tag(rf'<meta[^>]+property="{prop}"[^>]*content="([^"]*)"')
-                or tag(rf'<meta[^>]+content="([^"]*)"[^>]*property="{prop}"'))
-
-    page, host = tag(r"<title[^>]*>(.*?)</title>"), urlparse(url).netloc
-    if "greenhouse.io" in host and (match := re.match(r"job application for (.+) at (.+)$", page, re.I)):
-        return match[2], match[1]
-    if "ashbyhq.com" in host and " @ " in page:  # "Title @ Company"
-        title, company = page.rsplit(" @ ", 1)
-        return company, title
-    if "lever.co" in host and " - " in page:  # "Company - Title"
-        return tuple(page.split(" - ", 1))
-    if "workable.com" in host and " - " in page:  # "Title - Company"
-        title, company = page.rsplit(" - ", 1)
-        return company, title
-    # e.g. altera.wd1.myworkdayjobs.com/.../Software-Intern_R03373 -> Altera, "Software Intern"
-    slug = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
-    # jobs.lever.co/acme/..., boards.greenhouse.io/acme/...: the company is the first path segment
-    name = host.removeprefix("www.").split(".")[0]
-    if name in ("jobs", "boards", "job-boards", "apply", "careers"):
-        name = urlparse(url).path.strip("/").split("/")[0] or name
-    site = meta("og:site_name")
-    company = site if site and not AGGREGATORS.search(site) else name.title()
-    title = re.sub(r"_R?\d+$", "", slug).replace("-", " ").strip()
-    if len(title) < 4 or title.lower() in ("jobs", "careers", "job", "apply", "application", "opening"):
-        title = url  # "jobs" for every /jobs?id= link would make them all one posting
-    return company, meta("og:title") or title
-
-
 def job_from_url(url):
     """A job for any link: the saved one if find saw it, else one named from the posting's page."""
     stub = sources._job("link", "", "", [], url)
     if job := job_by_url(url):
         return job
-    page = direct_url(url)  # a ?gh_jid= careers page is named by its Greenhouse form
-    try:
-        request = urllib.request.Request(page, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=20) as r:
-            page, html = r.url, r.read(500_000).decode("utf-8", "replace")
-    except Exception:  # the link alone still names it, roughly
-        html = ""
-    stub["company"], stub["title"] = (part.strip() for part in describe(page, html))
+    # a ?gh_jid= careers page is named by its Greenhouse form; without a page the link alone still names it, roughly
+    stub["company"], stub["title"] = (part.strip() for part in describe(*fetch(direct_url(url))))
     save_job(stub)
     return stub
 
@@ -337,16 +417,18 @@ def job_from_url(url):
 def main(args):
     logging.basicConfig(level=logging.INFO)
     command, rest = (args[0], args[1:]) if args else ("", [])
-    if command == "fill" and len(rest) == 2:
+    if command == "fill" and (len(rest) == 1 or rest[1:] == ["--with-transcript"]):
+        form = fill(rest[0], with_transcript=len(rest) == 2)
         if env("DELPHI_APPLY_RUN"):  # started by run(), which has the lock
-            return asyncio.run(fill(rest[0], Path(rest[1])))
+            return asyncio.run(form)
         with apply_lock() as lock:
             if not lock:
-                sys.exit("Applying is already running.")
-            return asyncio.run(fill(rest[0], Path(rest[1])))
+                form.close()
+                sys.exit("An apply run is already going: nobody else should apply now.")
+            return asyncio.run(form)
     if command == "signin" and len(rest) == 2:
         return signin(*rest)
-    if command == "mark" and len(rest) == 2:
+    if command == "mark" and len(rest) >= 2:
         return mark(*rest)
     sys.exit(__doc__)
 

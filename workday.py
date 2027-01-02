@@ -14,9 +14,10 @@ from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
 
-from apply import SUCCESS, Unanswered, _wait_count, fill_form, open_page, resume_path, settle
+from apply import (SUCCESS, Refused, Unanswered, _wait_count, fill_form, open_page, press_submit, resume_path,
+                   settle)
 from config import PROFILE, ROOT, env
-from store import get_setting, set_setting, submitting, unconfirmed
+from store import get_setting, set_setting, unconfirmed
 
 log = logging.getLogger(__name__)
 WORKDAY = re.compile(r"\.myworkdayjobs\.com/|\.myworkdaysite\.com/")
@@ -240,8 +241,7 @@ async def apply(job, ask, confirm, stuck):
                     await _next_ready(page)  # so the screenshot shows the summary, not a spinner
                     if not await confirm(await page.screenshot(full_page=True)):
                         return "cancelled"
-                    submitting(job)
-                    await _next(page)  # labelled Submit on this page
+                    await press_submit(page, job, _next)  # labelled Submit on this page
                     await page.wait_for_timeout(4000)
                     if SUCCESS.search(await page.inner_text("body")):
                         return "submitted"
@@ -273,6 +273,9 @@ async def apply(job, ask, confirm, stuck):
                 if await _step(page) == step:
                     raise RuntimeError(f"still on '{step}' after Save and Continue")
             raise RuntimeError(f"no Review page after {MAX_PAGES} pages")
+        except Refused as e:
+            job["refused"] = str(e)
+            return "refused"
         except Unanswered as e:
             reason = str(e)
         except asyncio.TimeoutError:  # a question or the Submit check went unanswered for hours (asyncio's, not Playwright's)

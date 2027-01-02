@@ -10,6 +10,7 @@ import re
 import subprocess
 import threading
 import urllib.request
+from html import unescape
 from urllib.parse import urlparse
 
 from config import PROFILE, env
@@ -39,6 +40,66 @@ def final_url(url):
             return r.url
     except Exception:  # some sites refuse scripts; the link itself is the best we have
         return url
+
+
+def fetch(url):
+    """(where it landed, its HTML), or (url, "") when the site refuses."""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=20) as r:
+            return r.url, r.read(500_000).decode("utf-8", "replace")
+    except Exception:
+        return url, ""
+
+
+AGGREGATORS = re.compile(r"linkedin|indeed|glassdoor|simplify|ziprecruiter|monster", re.I)
+
+
+def describe(url, html=""):
+    """(company, title) of a posting: from its page in each job site's own title format ("Job Application for T at
+    C", "T @ C", ...), else og: tags, else the link. Never a page's generic <title> like "Careers | Acme": two
+    postings named alike would look like one already applied."""
+    def tag(pattern):
+        match = re.search(pattern, html, re.I | re.S)
+        return unescape(unescape(" ".join(match[1].split()))) if match else ""
+
+    def meta(prop):
+        return (tag(rf'<meta[^>]+property="{prop}"[^>]*content="([^"]*)"')
+                or tag(rf'<meta[^>]+content="([^"]*)"[^>]*property="{prop}"'))
+
+    page, host = tag(r"<title[^>]*>(.*?)</title>"), urlparse(url).netloc
+    if "greenhouse.io" in host and (match := re.match(r"job application for (.+) at (.+)$", page, re.I)):
+        return match[2], match[1]
+    if "ashbyhq.com" in host and " @ " in page:  # "Title @ Company"
+        title, company = page.rsplit(" @ ", 1)
+        return company, title
+    if "lever.co" in host and " - " in page:  # "Company - Title"
+        return tuple(page.split(" - ", 1))
+    if "workable.com" in host and " - " in page:  # "Title - Company"
+        title, company = page.rsplit(" - ", 1)
+        return company, title
+    # e.g. altera.wd1.myworkdayjobs.com/.../Software-Intern_R03373 -> Altera, "Software Intern"
+    slug = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
+    # jobs.lever.co/acme/..., boards.greenhouse.io/acme/...: the company is the first path segment
+    name = host.removeprefix("www.").split(".")[0]
+    if name in ("jobs", "boards", "job-boards", "apply", "careers"):
+        name = urlparse(url).path.strip("/").split("/")[0] or name
+    site = meta("og:site_name")
+    company = site if site and not AGGREGATORS.search(site) else name.title()
+    title = re.sub(r"_R?\d+$", "", slug).replace("-", " ").strip()
+    if len(title) < 4 or title.lower() in ("jobs", "careers", "job", "apply", "application", "opening"):
+        title = url  # "jobs" for every /jobs?id= link would make them all one posting
+    return company, meta("og:title") or title
+
+
+def company_names(url, html):
+    """Every name a posting's or form's own page gives its company: title, og:site_name, and the job data for search
+    engines. A company read from a link or a listing can be wrong, so the never-apply list is checked against these."""
+    names = [describe(url, html)[0]] if html else []
+    names += re.findall(r'<meta[^>]+property="og:site_name"[^>]*content="([^"]*)"', html, re.I)
+    for data in re.findall(r'"hiringOrganization"\s*:\s*(\{.{0,1000}|"[^"]*")', html, re.S):
+        names += re.findall(r'"name"\s*:\s*"([^"]+)"', data)[:1] if data.startswith("{") else [data.strip('"')]
+    return sorted({unescape(unescape(n)).strip() for n in names} - {""})
 
 
 def surf(program, session, budget=2000, timeout=180, keep_open=False):

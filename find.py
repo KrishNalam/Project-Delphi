@@ -1,4 +1,4 @@
-"""Part 1, finding: search the sources, filter, rank with Claude and add the picks to jobs/opportunities.md.
+"""Part 1, finding: search the sources, filter, rank and add the picks to jobs/opportunities.md.
 
 Run it with `jobs.py find`. It never imports the applying code (autoapply.py, apply.py, workday.py).
 """
@@ -7,7 +7,8 @@ import llm
 import sources
 from config import PROFILE
 from filters import blocked, company_in, keep, relevance, words
-from store import _key, already_applied, canonical, get_setting, is_new, save_job, set_setting, update_job
+from store import (_key, already_applied, get_setting, is_new, link_key, save_job, seen_links, set_setting,
+                   update_job)
 from web import direct_url, final_url
 
 source_warnings = []  # set by find_jobs, shown with its result
@@ -29,17 +30,17 @@ def find_jobs():
     countries = get_setting("countries")
     found = sources.github_repos() + sources.jobspy_jobs(countries)
     source_warnings[:] = check_sources(found)
-    fresh, blocks = {}, get_setting("blocked")
+    fresh, blocks, seen = {}, get_setting("blocked"), seen_links()
     for job in found:
         # Only jobs already shown are skipped, so unpicked or filtered-out ones get another look later.
-        if not is_new(job["id"]):
+        if not is_new(job["id"]) or link_key(job["url"]) in seen:
             continue
         save_job(job)
         if (keep(job, countries, PROFILE.get("needs_us_sponsorship", True), PROFILE.get("degree_level"),
                  PROFILE.get("terms") or ()) and not blocked(job, blocks) and not company_in(job, PROFILE.get("never_apply"))
                 and not already_applied(job)):
             fresh[job["id"]] = job
-    # Only 60 keyword matches (newest first on ties) go to Claude, to keep ranking cheap. Same role posted
+    # Only 60 keyword matches (newest first on ties) go to the model, to keep ranking cheap. Same role posted
     # twice counts once, keeping the company's own link over LinkedIn's (which the bot can't apply through).
     # Half the spots go to Canadian postings, since US ones need sponsorship.
     resume_words = words(PROFILE.get("resume_text", ""))
@@ -57,8 +58,10 @@ def find_jobs():
         # Follow short links now, so the digest can say whether the bot can fill the form and dedupe by real URL.
         job["url"] = direct_url(final_url(job["url"]))
         update_job({k: v for k, v in job.items() if k not in ("score", "why")})
-        if canonical(job["url"]) not in urls and not already_applied(job):
-            urls.add(canonical(job["url"]))
+        # The real link can also show a company the listing named otherwise.
+        if (link_key(job["url"]) not in urls | seen and not already_applied(job)
+                and not company_in(job, PROFILE.get("never_apply"))):
+            urls.add(link_key(job["url"]))
             picks.append(job)
     return picks
 

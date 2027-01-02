@@ -1,5 +1,6 @@
 """Rule-based filtering. Cheap and predictable, runs before any LLM call."""
 import re
+from urllib.parse import parse_qs, unquote, urlparse
 
 INTERN = re.compile(r"\bintern(ship)?s?\b|\bco-?op\b|\bstudent\b|\bplacement\b", re.I)
 # Simplify's own sponsorship tags, plus phrases in free-text descriptions (LinkedIn/Indeed).
@@ -51,10 +52,26 @@ def blocked(job, terms):
     return next((t for t in terms if f" {t} " in company or f" {t} " in title), None)
 
 
+# Sites that host many companies' forms: the company is in the path there (jobs.lever.co/acme/...).
+SHARED_HOSTS = re.compile(r"(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkdaysite\.com"
+                          r"|jobvite\.com|recruitee\.com|teamtailor\.com|rippling\.com|dayforcehcm\.com)$")
+FORM_HOSTS = re.compile(r"^(docs|forms|sites)\.google\.com$")  # anyone's form, not Google's
+
+
 def company_in(job, names):
-    """The name in `names` this job's company has in it, as whole words ("acme" covers Acme Robotics), else None."""
-    company = f" {block_term(job['company'])} "
-    return next((n for n in names or () if block_term(n) and f" {block_term(n)} " in company), None)
+    """The name in `names` this job belongs to, else None: whole words of its company ("acme" covers Acme Robotics), of
+    the names its page gave itself (job["seen_as"]), or of its link's address (jobs.acme.com, jobs.lever.co/acme), since
+    a company read from a link can be wrong."""
+    url = urlparse(job.get("url") or "")
+    host = (url.hostname or "").lower()
+    address = [] if FORM_HOSTS.search(host) else host.split(".")
+    if SHARED_HOSTS.search(host):
+        # /acme/..., or /en-US/recruiting/acme/...: the first part that's a name. Greenhouse embeds: ?for=acme
+        parts = [p for p in unquote(url.path).split("/") if p and not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?|recruiting", p, re.I)]
+        address += parts[:1] + parse_qs(url.query).get("for", [])
+    texts = [f" {block_term(t)} " for t in (job["company"], *(job.get("seen_as") or ()), *address)]
+    return next((n for n in names or () if (name := block_term(n)) and any(
+        f" {name} " in text or text.replace(" ", "") == name.replace(" ", "") for text in texts)), None)
 
 
 def block_term(text):

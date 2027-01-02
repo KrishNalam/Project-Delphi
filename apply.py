@@ -20,7 +20,7 @@ from playwright.async_api import async_playwright
 import llm
 from config import PROFILE, ROOT, env
 from store import canonical, not_sent, submitting, unconfirmed
-from web import direct_url
+from web import company_names, direct_url
 
 log = logging.getLogger(__name__)
 ANSWERS = ROOT / "answers.json"  # label -> your answer, reused on every later form
@@ -214,8 +214,8 @@ def resume_path(job=None):
     """The resume for this job: the first `resumes:` variant with one of its keywords in the job title, else
     resume_pdf."""
     title = f" {re.sub(r'[^a-z0-9+#]+', ' ', job['title'].lower())} " if job else ""
-    if env("RESUME_PDF"):  # one posting's own file, e.g. resume and transcript in one PDF
-        return Path(env("RESUME_PDF"))
+    if job and job.get("resume"):  # this form's own file: resume and transcript in one PDF
+        return Path(job["resume"])
     chosen = next((v["pdf"] for v in PROFILE.get("resumes") or []
                    if any(f" {re.sub(r'[^a-z0-9+#]+', ' ', k.lower()).strip()} " in title
                           for k in v.get("keywords", []))), None)
@@ -664,13 +664,10 @@ REJECTED = re.compile(r"required|invalid|not valid|missing|blank|too (long|short
 VAGUE = re.compile(r"went wrong|try again|server|network|already", re.I)
 
 
-async def why_not_submitted(page):
-    """After a Submit that didn't confirm: (why, whether the page shows that nothing was sent). A visible CAPTCHA
-    challenge, or the form still there with its own error messages, means it wasn't."""
+async def _complaints(page):
+    """(is a CAPTCHA challenge open, the error messages on the page)."""
     captcha = page.locator('iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com"][src*="challenge"], '
                            'iframe[title*="challenge" i]').filter(visible=True)
-    if await captcha.count():
-        return "a CAPTCHA came up after Submit, so it needs you", True
     errors = page.locator('[role=alert], [aria-live=assertive], [class*="error" i]:not(:has(*)), '
                           '[class*="invalid" i]:not(:has(*))').filter(visible=True)
     texts = []
@@ -678,7 +675,23 @@ async def why_not_submitted(page):
         text = " ".join(text.split())
         if 2 < len(text) < 200 and text not in texts:
             texts.append(text)
-    if texts:
+    return bool(await captcha.count()), texts
+
+
+async def before_submit(page):
+    """What the page shows right before Submit is pressed: only what comes up after that says anything about it."""
+    captcha, errors = await _complaints(page)
+    return {"captcha": captcha, "errors": errors, "labels": {f["label"] for f in await page.evaluate(EXTRACT_JS)}}
+
+
+async def why_not_submitted(page, before):
+    """After a Submit that didn't confirm: (why, whether the page shows that nothing was sent). Only a CAPTCHA
+    challenge that came up after it, or the form still there with new messages about its fields, means it wasn't.
+    When in doubt it may have been sent."""
+    captcha, errors = await _complaints(page)
+    if captcha and not before["captcha"]:
+        return "a CAPTCHA came up after Submit, so it needs you", True
+    if texts := [t for t in errors if t not in before["errors"]]:
         form = await page.get_by_role("button", name=SUBMIT).filter(visible=True).count()
         refused = bool(form) and any(map(REJECTED.search, texts)) and not any(map(VAGUE.search, texts))
         return "the form wasn't accepted: " + "; ".join(texts[:4]), refused
@@ -687,13 +700,14 @@ async def why_not_submitted(page):
 
 async def _verify_email(page, job, ask, before):
     """If the site emailed a code to confirm the application, ask for it, type it in and submit again.
-    The code goes in one box, or one character per box. False if no code was asked for. `before` is the labels the
-    form had before Submit: only boxes that appeared since count (else a rejected form could be submitted twice)."""
+    The code goes in one box, or one character per box. Returns what the page showed before that second Submit, or
+    None if no code was asked for. `before` is before_submit(): only boxes that appeared since count (else a rejected
+    form could be submitted twice)."""
     boxes = [f for f in await read_fields(page)
-             if f["type"] in ("text", "tel", "number") and f["label"] not in before
+             if f["type"] in ("text", "tel", "number") and f["label"] not in before["labels"]
              and CODE.search(f"{f['label']} {f['placeholder']}")]
     if not boxes:
-        return False
+        return None
     not_sent(job)  # the site holds it until the code is in
     host = re.sub(r"^www\.", "", re.sub(r"^https?://([^/]+).*", r"\1", page.url))
     (code,) = await ask([f"{host} emailed a verification code to {PROFILE.get('email', 'your email')}. "
@@ -704,14 +718,27 @@ async def _verify_email(page, job, ask, before):
     parts = [code] if len(boxes) == 1 else list(code)
     for box, part in zip(boxes, parts):
         await page.locator(f'[data-delphi="{box["index"]}"]').fill(part)
-    submitting(job)
-    await _submit(page)
-    return True
+    before = await before_submit(page)
+    await press_submit(page, job, _submit)
+    return before
+
+
+class Refused(Exception):
+    """This job must not be sent (any more). Nothing was pressed."""
+
+
+async def press_submit(page, job, press):
+    """The one place where Submit is pressed: checked and put on record in one step right before it."""
+    job["seen_as"] = sorted({*(job.get("seen_as") or ()), *company_names(page.url, await page.content())})
+    if why := submitting(job):
+        raise Refused(why)
+    await press(page)
 
 
 async def apply(job, ask, confirm, stuck):
     """Fill and submit. Returns 'submitted', 'cancelled', 'unsupported', 'manual' (you finished it), 'handoff'
-    (not sent) or 'unconfirmed' (Submit was pressed, but the site never said it went through).
+    (not sent), 'refused' (must not be sent, see job["refused"]) or 'unconfirmed' (Submit was pressed, but the site
+    never said it went through).
 
     Async callbacks into the caller: ask(questions) -> answers, confirm(png) -> bool, and
     stuck(reason, png) -> bool when it can't be finished here (True = you finished it yourself).
@@ -722,21 +749,25 @@ async def apply(job, ask, confirm, stuck):
     async with async_playwright() as p:
         page = await open_page(p, apply_url(job["url"]))
         try:
-            if not (fields := await fill_form(page, job, ask, resume)):
+            if not await fill_form(page, job, ask, resume):
                 raise RuntimeError("found no form fields on the page")
             if not await confirm(await page.screenshot(full_page=True)):
                 return "cancelled"
-            submitting(job)
-            await _submit(page)
+            before = await before_submit(page)
+            await press_submit(page, job, _submit)
             if SUCCESS.search(await page.inner_text("body")):
                 return "submitted"
-            if (await _verify_email(page, job, ask, {f["label"] for f in fields})
-                    and SUCCESS.search(await page.inner_text("body"))):
-                return "submitted"
-            reason, nothing_sent = await why_not_submitted(page)
+            if second := await _verify_email(page, job, ask, before):
+                before = second
+                if SUCCESS.search(await page.inner_text("body")):
+                    return "submitted"
+            reason, nothing_sent = await why_not_submitted(page, before)
             reason = reason[0].upper() + reason[1:]
             if nothing_sent:
                 not_sent(job)
+        except Refused as e:
+            job["refused"] = str(e)
+            return "refused"
         except Unanswered as e:
             reason = str(e)
         except asyncio.TimeoutError:  # a question or the Submit check went unanswered for hours (asyncio's, not Playwright's)

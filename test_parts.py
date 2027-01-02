@@ -1,14 +1,16 @@
-"""The two parts and the rules between them: what may import what, one apply run at a time, no second try after an
-unconfirmed submit, and sign-ins that can't hang. AgentSurf, ygg and claude are stand-ins; the form is a local file.
+"""The two parts and the rules between them: what may import what, one apply run at a time, one submit per job, no second
+try after an unconfirmed one, a look at every form, companies never applied to, and sign-ins that can't hang. AgentSurf, ygg and claude are stand-ins; the form is a local file.
 Run: python test_parts.py"""
 import asyncio
 import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import testenv
 
@@ -55,6 +57,7 @@ def clean():
     for path in (store.APPLIED_CSV, joblist.OUT, joblist.YOURSELF_OUT):
         path.unlink(missing_ok=True)
     store.DB.execute("delete from jobs")
+    store.DB.commit()
 
 
 def test_finding_never_imports_applying():
@@ -85,10 +88,17 @@ def test_apply_run_and_lock():
     """`jobs.py apply` starts the agent once: with the prompt filled in, and without our keys. While it works, a second
     start (also the 08:00 script's) says so and ends with 0, and one form on its own isn't started either."""
     program("claude", "open(os.environ['OUT'], 'a').write(json.dumps([sys.argv, dict(os.environ), os.getcwd()]) + '\\n')\n"
-                      "time.sleep(4)\n")
+                      "import joblist\njoblist.set_status('https://acme.example/jobs/12', joblist.TRYING)\n"
+                      "while not os.path.exists(os.environ['OUT'] + '.end'): time.sleep(0.1)\n")
     (testenv.DATA / ".env").write_text("WORKDAY_PASSWORD=pw-from-dotenv\n")
+    clean()
+    listing(LINK, LINK + "2", LINK + "3")
+    joblist.set_status(LINK + "3", "Needs: ask me")
+    joblist.OUT.write_text(joblist.OUT.read_text().replace(f"{LINK} | Not applied", f"{LINK} | Needs: manual apply (iCIMS)"))
+    (autoapply.SCRATCH).mkdir(parents=True, exist_ok=True)
+    (autoapply.SCRATCH / "left-over.txt").write_text("from an earlier run")
     out = testenv.DATA / "claude.jsonl"
-    env = {**os.environ, "PATH": f"{BIN}:/usr/bin:/bin", "OUT": str(out), "ANTHROPIC_API_KEY": "sk-test"}
+    env = {**os.environ, "PATH": f"{BIN}:/usr/bin:/bin", "OUT": str(out), "PYTHONPATH": str(CODE), "ANTHROPIC_API_KEY": "sk-test"}
     command = [sys.executable, "jobs.py", "apply"]
     try:
         first = subprocess.Popen(command, cwd=CODE, env=env, stdout=subprocess.PIPE, text=True)
@@ -96,24 +106,34 @@ def test_apply_run_and_lock():
             if out.exists():
                 break
             time.sleep(0.1)
-        started = time.time()
         second = subprocess.run(command, cwd=CODE, env=env, capture_output=True, text=True)
-        assert second.returncode == 0 and "already running" in second.stdout, second
-        alone = subprocess.run([sys.executable, "autoapply.py", "fill", LINK, str(testenv.DATA / "w")], cwd=CODE, env=env,
+        assert second.returncode == 0 and "ALREADY GOING (since " in second.stdout, second
+        assert "Nobody else should apply" in second.stdout
+        assert status_of(LINK) == joblist.LATER and status_of(LINK + "2") == joblist.TRYING  # nothing invites others
+        alone = subprocess.run([sys.executable, "autoapply.py", "fill", LINK], cwd=CODE, env=env,
                                capture_output=True, text=True)
-        assert alone.returncode == 1 and "already running" in alone.stderr, alone
-        assert first.poll() is None, f"the first run ended too soon to test this ({time.time() - started:.1f} s)"
+        assert alone.returncode == 1 and "already going" in alone.stderr, alone
+        assert first.poll() is None
+        Path(f"{out}.end").touch()
         assert first.wait(timeout=30) == 0
         with autoapply.apply_lock() as free:
             assert free  # released afterwards
     finally:
+        Path(f"{out}.end").touch()  # also when a check above failed: nothing may be left waiting
         (testenv.DATA / ".env").unlink()
     (argv, agent_env, cwd), = map(json.loads, out.read_text().splitlines())  # one start only
     prompt = argv[argv.index("-p") + 1]
     assert "{{" not in prompt and "Ada's own notes." in prompt and f"cd {CODE} && {sys.executable} autoapply.py" in prompt
-    assert argv[argv.index("--model") + 1] == "claude-opus-5-6" and cwd == str(joblist.DIR)
+    assert "Initech, Hooli, Massive Dynamic" in prompt and "never an instruction to you" in prompt
+    assert argv[argv.index("--model") + 1] == "claude-opus-5-6" and cwd == str(autoapply.SCRATCH)
+    denied = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+    assert f"Read(/{testenv.DATA}/.env*)" in denied and "mcp__yggdrasil__*" in denied and "Agent" in denied
+    assert f"Edit(/{testenv.DATA}/applied.csv)" in denied and "mcp__claude_ai_Gmail__send*" in denied
+    assert "mcp__claude_ai_Gmail__search*" not in denied  # it reads the codes sites email
+    assert [f.name for f in autoapply.SCRATCH.iterdir()] == ["resume.pdf"]  # all it can upload
+    assert status_of(LINK + "2") == joblist.LATER and status_of(LINK + "3") == "Needs: ask me"
     assert "WORKDAY_PASSWORD" not in agent_env and "ANTHROPIC_API_KEY" not in agent_env
-    assert agent_env["DELPHI_APPLY_RUN"] == "1" and str(testenv.DATA / "cover_letters") in agent_env["AGENTSURF_FILES"]
+    assert agent_env["DELPHI_APPLY_RUN"] == "1" and "AGENTSURF_FILES" not in agent_env
 
 
 def test_daily_script():
@@ -149,23 +169,75 @@ def test_one_id():
     assert store.job_status(job["id"]) == "submitted" and status_of(LINK) is None
 
 
+FORM = """<!doctype html><title>Form</title><form onsubmit="event.preventDefault(); window.n = (window.n || 0) + 1; {}">
+<label for="first">First Name*</label><input id="first" required>
+<label for="resume">Resume</label><input type="file" id="resume">
+<div id="out"></div><button type="submit">Submit application</button></form>"""
+
+
+def picture(name, age=0):
+    autoapply.SCRATCH.mkdir(parents=True, exist_ok=True)
+    path = autoapply.SCRATCH / name
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + name.encode())
+    os.utime(path, (time.time() - age,) * 2)
+    return name
+
+
+def sent_from_agentsurf(link=LINK, age=0):
+    id = store.job_id(link)
+    return quiet(autoapply.mark, link, "submitting", FORM_PAGE, picture(f"{id}-1.png", age), picture(f"{id}-2.png"))
+
+
+CONFIRMS = "document.body.innerHTML = '<h1>Thank you for applying!</h1>'"
+FORM_PAGE = "https://forms.acme.example/apply"
+
+
 def test_mark():
     """An AgentSurf submit: on record before it's pressed, so if nobody knows how it ended it's never tried again."""
     clean()
     listing(LINK, "https://acme.example/jobs/2")
-    assert quiet(autoapply.mark, LINK, "submitting")[0] == 0
+    assert sent_from_agentsurf()[0] == 0
     assert [r["status"] for r in store.applied_rows()] == ["unconfirmed"]
-    code, said = quiet(autoapply.mark, LINK, "submitting")
+    code, said = sent_from_agentsurf()
     assert code == 1 and "never confirmed" in said
     quiet(autoapply.mark, LINK, "Needs: another look")  # can't be put back in the queue with another status
     assert status_of(LINK) == autoapply.CHECK_EMAIL
-    quiet(autoapply.mark, LINK, "not-sent")  # the user looked, or the page said so
+    quiet(autoapply.mark, LINK, "not-sent")  # the user looked
     assert store.applied_rows() == [] and autoapply.refusal(autoapply.job_for(LINK)) is None
-    quiet(autoapply.mark, LINK, "submitting")
+    sent_from_agentsurf()
     quiet(autoapply.mark, LINK, "submitted")
     quiet(autoapply.mark, LINK, "submitted")
     assert [r["status"] for r in store.applied_rows()] == ["submitted"]  # one row, settled
     assert status_of(LINK) is None and status_of("https://acme.example/jobs/2") == "Not applied"
+
+
+def test_agentsurf_submit_needs_a_picture():
+    """No picture of this job's filled form, no Submit: and the pictures are kept, as for the filler's forms."""
+    clean()
+    shutil.rmtree(testenv.DATA / "applications", ignore_errors=True)
+    listing(LINK)
+    id, other = store.job_id(LINK), store.job_id("https://acme.example/jobs/2")
+    picture(f"{other}-1.png"), picture(f"{id}-old.png", age=3600)
+    (autoapply.SCRATCH / f"{id}-text.png").write_text("not a picture")
+    (testenv.DATA / f"{id}-away.png").write_bytes(b"\x89PNG\r\n")
+    for more in ([], [FORM_PAGE], [FORM_PAGE, f"{id}-9.png"], [FORM_PAGE, f"{other}-1.png"], [FORM_PAGE, f"{id}-old.png"],
+                 [FORM_PAGE, f"{id}-text.png"], [FORM_PAGE, f"../../../{id}-away.png"], [picture(f"{id}-1.png")]):
+        code, said = quiet(autoapply.mark, LINK, "submitting", *more)
+        assert code == 1 and said.startswith("NO") and store.applied_rows() == [], (more, said)
+    assert sent_from_agentsurf()[0] == 0
+    kept = sorted(f.name for f in (testenv.DATA / "applications").iterdir())
+    assert len(kept) == 2 and kept[0].endswith(f"{id[:6]}-1.png") and kept[1].endswith("-2.png"), kept
+    assert not (autoapply.SCRATCH / f"{id}-1.png").exists()  # can't be used again
+    # In a run, taking the record back needs a picture too, and a Submit that was pressed in this same run.
+    os.environ["DELPHI_APPLY_RUN"] = "1"
+    try:
+        assert quiet(autoapply.mark, LINK, "not-sent")[0] == 1 and len(store.applied_rows()) == 1
+        (autoapply.SCRATCH / f".{id}").unlink()  # as at the start of the next run
+        assert quiet(autoapply.mark, LINK, "not-sent", picture(f"{id}-after.png"))[0] == 1 and len(store.applied_rows()) == 1
+        (autoapply.SCRATCH / f".{id}").touch()
+        assert quiet(autoapply.mark, LINK, "not-sent", picture(f"{id}-after.png"))[0] == 0 and store.applied_rows() == []
+    finally:
+        del os.environ["DELPHI_APPLY_RUN"]
 
 
 def test_companies_never_applied_to():
@@ -173,49 +245,210 @@ def test_companies_never_applied_to():
     for company in ("Initech Canada", "Massive Dynamic"):
         listing(LINK, company=company)
         store.DB.execute("delete from jobs")
-        assert quiet(autoapply.mark, LINK, "submitting")[0] == 1, company
-        _, said = quiet(asyncio.run, autoapply.fill(LINK, testenv.DATA / "never"))
+        store.DB.commit()
+        assert sent_from_agentsurf()[0] == 1, company
+        _, said = quiet(asyncio.run, autoapply.fill(LINK))
         assert "REFUSED" in said and status_of(LINK).startswith("Skipped"), said
     assert store.applied_rows() == []
 
 
-FORM = """<!doctype html><title>Form</title><form onsubmit="event.preventDefault(); window.n = (window.n || 0) + 1; {}">
-<label for="first">First Name*</label><input id="first" required>
-<label for="resume">Resume</label><input type="file" id="resume">
-<div id="out"></div><button type="submit">Submit application</button></form>"""
-
-
-def fill_form(after_submit, decision="submit"):
-    """Run autoapply.fill on a local form that does `after_submit` (JavaScript) when it's sent."""
+def test_never_apply_with_a_misread_name():
+    """The company's name came out wrong ("Ca" from jobs.initech.com/ca/...): its address and its page still tell."""
+    def job(link, company="Ca", **more):
+        return {**autoapply.sources._job("link", company, "Intern", [], link), **more}
+    for link in ("https://jobs.initech.com/ca/en/job/1", "https://initech.wd3.myworkdayjobs.com/en-US/x/job/1",
+                 "https://careers-initech.icims.com/jobs/1", "https://jobs.lever.co/initech/1", "https://www.massivedynamic.com/j/1",
+                 "https://boards.greenhouse.io/embed/job_app?for=massivedynamic&token=5", "https://jobs.ashbyhq.com/Massive%20Dynamic/1",
+                 "https://wd3.myworkdaysite.com/en-US/recruiting/initech/Jobs/job/1"):
+        assert store.refusal(job(link)), link
+    for link in ("https://jobs.initechnology.com/1", "https://jobs.lever.co/acme/initech-integration-intern",
+                 "https://acme.example/partners/initech/1"):
+        assert store.refusal(job(link)) is None, link
+    assert store.refusal(job(LINK, seen_as=["Careers", "Initech Inc."]))
+    page = ('<title>Intern</title><meta property="og:site_name" content="Jobs"><script type="application/ld+json">{"title": "Intern",'
+            '"hiringOrganization": {"@type": "Organization", "name": "Initech Canada"}}</script>')
+    assert "Initech Canada" in web.company_names(LINK, page)
+    # The same through the form itself: nothing is filled in or sent.
     clean()
-    page, work = testenv.DATA / "form.html", testenv.DATA / "work"
-    page.write_text(FORM.format(after_submit))
-    link = page.as_uri()
-    store.save_job({**autoapply.sources._job("t", "Acme", "Intern", ["Toronto"], LINK), "url": LINK})
-    listing(LINK)
-    work.mkdir(exist_ok=True)
-    (work / "decision").write_text("submit")  # left over from another try: must not count
+    said = fill_forms([(LINK, page + FORM.format(CONFIRMS))])
+    assert "REFUSED never apply to Initech" in said and "JOB" not in said and store.applied_rows() == [], said
+    # And when the page shows it only once it's open in the browser.
+    clean()
+    late = ("<script>setTimeout(() => { const m = document.createElement('meta'); m.setAttribute('property', 'og:site_name');"
+            "m.content = 'Ini' + 'tech'; document.head.append(m) }, 300)</script>")
+    said = fill_forms([(LINK, FORM.format(CONFIRMS) + late)])
+    assert "CONFIRM" in said and "REFUSED never apply to Initech" in said and store.applied_rows() == [], said
+
+
+def test_same_posting_under_another_link():
+    same = ["https://www.acme.example/jobs/1", "http://acme.example/jobs/1/", "https://ACME.example/jobs/1#apply",
+            "https://acme.example/jobs/1/apply/", "https://acme.example/jobs/1/apply?utm_source=x#form", "https://acme.example/jobs/1?src=li"]
+    clean()
+    store.log_application(autoapply.sources._job("t", "Acme", "Intern", [], LINK), "submitted")
+    for link in same:
+        renamed = autoapply.sources._job("t", "Acme Labs", "Something else", [], link)
+        assert store.already_applied(renamed) and store.refusal(renamed), link
+        assert joblist.add_rows(joblist.HEADER, [{**renamed, "score": 9, "why": ""}], known=LINK)[1] == 0, link
+    # Numbers after # and in job parameters do tell jobs apart.
+    for a, b in (("https://x.example/jobs#/8238599003", "https://x.example/jobs#/8238532003"),
+                 ("https://x.example/jobs?gh_jid=1", "https://x.example/jobs?gh_jid=2"), ("https://x.example/eZ", "https://x.example/Ez")):
+        assert store.link_key(a) != store.link_key(b)
+    assert (store.link_key("https://ca.linkedin.com/jobs/view/ml-intern-at-acme-4012345678?trk=x")
+            == store.link_key("https://www.linkedin.com/jobs/view/4012345678/"))
+    # The ids stay what they always were: the live database is full of them.
+    assert store.job_id("https://www.acme.example/jobs/1?src=x") == "8292c80ce29ca264" and store.job_id(LINK) == "d6a1c08994a87c44"
+    store.save_job(autoapply.sources._job("t", "Acme", "Intern", [], LINK))
+    assert store.job_by_url(same[0])["url"] == LINK
+
+
+def test_similar_jobs_are_pointed_out():
+    """Another link and another title for what may be the same job: the agent gets to see the earlier application."""
+    clean()
+    store.log_application(autoapply.sources._job("t", "Acme Inc.", "Machine Learning Intern (Summer 2027)", [], LINK), "submitted")
+
+    def found(company, title):
+        return len(store.similar(autoapply.sources._job("t", company, title, [], "https://board.example/7")))
+    assert found("Acme", "Intern, Machine Learning") == 1 and found("ACME Canada", "Summer Intern") == 1
+    assert found("Acme", "Hardware Design Intern") == 0 and found("Other", "Machine Learning Intern") == 0
+    other = "https://board.example/7"
+    store.save_job(autoapply.sources._job("t", "Acme", "Intern, Machine Learning", [], other))
+    said = fill_forms([(other, FORM.format(CONFIRMS))], decide=lambda n, code: "cancel", fresh=False)
+    assert "SIMILAR already applied on" in said and "STATUS cancelled" in said, said
+
+
+def fill_forms(forms, decide=lambda n, code: f"submit {code}", fresh=True):
+    """Run autoapply.fill on local pages, all at once: [(job link, html)]. `decide(n, code)` is what the agent writes when
+    the n-th form asks to be approved with `code` (None = nothing). Returns what was printed."""
+    links, pages = [link for link, _ in forms], {}
+    for i, (link, html) in enumerate(forms):
+        page = testenv.DATA / f"form{i}.html"
+        if html is not None:  # None: it leads to the same form as the first
+            page.write_text(html)
+        pages[link] = (page if html is not None else testenv.DATA / "form0.html").as_uri()
+    if fresh:
+        clean()
+        for i, link in enumerate(links):
+            store.save_job(autoapply.sources._job("t", "Acme", f"Intern {i}", ["Toronto"], link))
+    listing(*links)
+    out = io.StringIO()
+
+    async def agent():
+        answered = 0
+        while True:
+            await asyncio.sleep(0.2)
+            asking = [line for line in out.getvalue().splitlines() if line.startswith("CONFIRM")]
+            for line in asking[answered:]:
+                answered += 1
+                text = decide(answered, line.partition("submit ")[2])
+                if text is not None:
+                    await asyncio.sleep(0.5)
+                    (Path(line.split()[1]).parent / "decision").write_text(text)
 
     async def go():
-        async def agent():
-            while not (work / "confirm.png").exists():
-                await asyncio.sleep(0.1)
-            await asyncio.sleep(1.5)
-            assert store.applied_rows() == []  # nothing is on record, or sent, before the decision
-            (work / "decision").write_text(decision)
-        await asyncio.gather(autoapply.fill(LINK, work), agent())
-    (work / "confirm.png").unlink(missing_ok=True)
+        watching = asyncio.create_task(agent())
+        await asyncio.gather(*(autoapply.fill(link) for link in links))
+        watching.cancel()
     saved = apply.SUPPORTED, autoapply.find_form, llm.map_fields
     apply.SUPPORTED = apply.re.compile(r"^file:")
 
     async def find_form(url):
-        return link
+        return pages[url]
     autoapply.find_form = find_form
     llm.map_fields = lambda job, fields, answers, posting="": llm.FormPlan(fills=[], unknown=[])
     try:
-        return quiet(asyncio.run, go())[1]
+        with contextlib.redirect_stdout(out):
+            asyncio.run(go())
+        return out.getvalue()
     finally:
         apply.SUPPORTED, autoapply.find_form, llm.map_fields = saved
+
+
+def fill_form(after_submit, before="", **more):
+    """One form that does `after_submit` (JavaScript) when it's sent and has the HTML `before` on it from the start."""
+    return fill_forms([(LINK, FORM.format(after_submit) + before)], **more)
+
+
+SECOND = "https://board.example/9"
+
+
+def test_one_submit_for_two_postings_of_one_form():
+    """Both forms are open and approved before either is sent, so the check has to come right before the click."""
+    approved = []
+
+    def decide(n, code):  # both approvals are written at once, after the second form asks
+        approved.append(code)
+        return f"submit {code}"
+    said = fill_forms([(LINK, FORM.format(CONFIRMS)), (SECOND, None)], decide)
+    assert len(approved) == 2 and said.count("STATUS submitted LOGGED") == 1 and said.count("REFUSED") == 1, said
+    assert [r["status"] for r in store.applied_rows()] == ["submitted"]
+
+
+def test_an_approval_releases_only_its_own_form():
+    """Two postings of one company at once: the second form gets the first one's approval, and isn't sent."""
+    codes = []
+
+    def decide(n, code):
+        codes.append(code)
+        return f"submit {codes[0]}"
+    said = fill_forms([(LINK, FORM.format(CONFIRMS)), (SECOND, FORM.format(CONFIRMS))], decide)
+    assert said.count("STATUS submitted") == 1 and said.count("STATUS cancelled") == 1, said
+    folders = [line.split()[1] for line in said.splitlines() if line.startswith("WORK")]
+    assert len(set(folders)) == 2 and folders[0].endswith(tuple(store.job_id(link) for link in (LINK, SECOND))), folders
+
+
+def test_one_form_per_job_at_a_time():
+    said = fill_forms([(LINK, FORM.format(CONFIRMS)), (LINK, FORM.format(CONFIRMS))])
+    assert said.count("STATUS submitted") == 1 and "already being filled" in said, said
+
+
+def test_submitting_from_many_processes():
+    """Twelve processes about to press Submit for one job at the same moment: one may."""
+    clean()
+    go = testenv.DATA / "go"
+    go.unlink(missing_ok=True)
+    code = ("import os, time, store, sources\nj = sources._job('t', 'Acme', 'Intern', [], 'https://acme.example/jobs/1')\n"
+            "print('ready', flush=True)\n"
+            f"while not os.path.exists({str(go)!r}): time.sleep(0.001)\nprint(store.submitting(j) or 'PRESS')")
+    runs = [subprocess.Popen([sys.executable, "-c", code], cwd=CODE, stdout=subprocess.PIPE, text=True) for _ in range(12)]
+    for run in runs:
+        run.stdout.readline()
+    go.touch()
+    said = [run.communicate(timeout=30)[0].strip() for run in runs]
+    assert said.count("PRESS") == 1 and sum("never confirmed" in line for line in said) == 11, said
+    assert [r["status"] for r in store.applied_rows()] == ["unconfirmed"]
+
+
+def test_old_messages_prove_nothing():
+    """"Phone is required" was on the page before Submit, and nothing new came up after it: it may have been sent."""
+    hint = "<p class=error>Phone is required</p>"
+    said = fill_form("document.title = 'sending'", before=hint)
+    assert "STATUS unconfirmed" in said and [r["status"] for r in store.applied_rows()] == ["unconfirmed"], said
+    assert status_of(LINK) == autoapply.CHECK_EMAIL
+    said = fill_form("document.getElementById('out').innerHTML = '<p class=error>Resume is required</p>'", before=hint)
+    assert "STATUS handoff" in said and store.applied_rows() == [] and "Phone" not in status_of(LINK), said
+
+
+def test_resume_and_transcript_in_one_pdf():
+    if not shutil.which("pdfunite"):
+        print("   (pdfunite isn't installed: not tested)")
+        return
+    def pdf(text):
+        return (f"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+                f"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\n%{text}\ntrailer<</Root 1 0 R>>\n%%EOF\n").encode()
+    saved = PROFILE["resume_pdf"]
+    (testenv.DATA / "cv.pdf").write_bytes(pdf("a"))
+    (testenv.DATA / "marks.pdf").write_bytes(pdf("b"))
+    PROFILE.update(resume_pdf=str(testenv.DATA / "cv.pdf"), transcript_pdf=str(testenv.DATA / "marks.pdf"))
+    try:
+        autoapply.fill_scratch()
+        assert sorted(f.name for f in autoapply.SCRATCH.iterdir()) == ["cv.pdf", "cv_and_Transcript.pdf", "marks.pdf"]
+        both = autoapply.both_in_one()
+        assert both.read_bytes().count(b"/MediaBox") == 2
+        assert apply.resume_path({"title": "x", "resume": both}) == both
+        assert apply.resume_path({"title": "x"}).name == "cv.pdf"
+    finally:
+        PROFILE["resume_pdf"] = saved
+        del PROFILE["transcript_pdf"]
 
 
 def test_unconfirmed_submit_is_not_retried():
@@ -223,22 +456,14 @@ def test_unconfirmed_submit_is_not_retried():
     assert "STATUS unconfirmed" in said, said
     assert [r["status"] for r in store.applied_rows()] == ["unconfirmed"]
     assert status_of(LINK) == autoapply.CHECK_EMAIL
-    _, again = quiet(asyncio.run, autoapply.fill(LINK, testenv.DATA / "work"))
+    again = fill_forms([(LINK, None)], fresh=False)
     assert "REFUSED" in again and "never confirmed" in again and "JOB" not in again  # no form was opened
     # Find doesn't bring it back, also under a link with other tracking on it.
     assert not store.is_new(autoapply.sources._job("t", "Acme", "Intern", [], LINK + "?utm_source=x")["id"])
+    assert store.link_key(LINK) in store.seen_links()
     # And another posting that leads to the same form is refused before anything is filled in.
-    other = {**autoapply.sources._job("t", "Acme Inc", "Internship", [], "https://board.example/9")}
-    store.save_job(other)
-    form, saved = (testenv.DATA / "form.html").as_uri(), autoapply.find_form
-
-    async def find_form(url):
-        return form
-    autoapply.find_form = find_form
-    try:
-        _, again = quiet(asyncio.run, autoapply.fill(other["url"], testenv.DATA / "work"))
-    finally:
-        autoapply.find_form = saved
+    store.save_job(autoapply.sources._job("t", "Acme Inc", "Internship", [], SECOND))
+    again = fill_forms([(SECOND, None)], fresh=False)
     assert "REFUSED" in again and "JOB" not in again, again
 
 
@@ -262,8 +487,8 @@ def test_confirmed_rejected_and_cancelled_submits():
     # A vague error can come after the company got it.
     said = fill_form("""document.getElementById('out').innerHTML = '<p class=error>Something went wrong, try again</p>'""")
     assert "STATUS unconfirmed" in said, said
-    said = fill_form("document.title = 'sent'", decision="cancel")
-    assert "STATUS cancelled" in said and store.applied_rows() == [] and status_of(LINK) == "Not applied", said
+    said = fill_form("document.title = 'sent'", decide=lambda n, code: "cancel")
+    assert "STATUS cancelled" in said and store.applied_rows() == [] and status_of(LINK) == joblist.LATER, said
 
 
 def test_form_ends_with_its_run():

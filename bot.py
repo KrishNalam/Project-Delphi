@@ -27,7 +27,7 @@ from config import PROFILE, ROOT, env
 from filters import DEGREES, block_term, degree_kind
 from find import find_jobs, source_warnings
 from store import (already_applied, applied_rows, get_job, get_setting, jobs_with_status, log_application, not_sent,
-                   set_setting, set_status, status_counts, unconfirmed)
+                   refusal, set_setting, set_status, status_counts, unconfirmed)
 
 log = logging.getLogger("delphi")
 CHAT_ID = int(env("TELEGRAM_CHAT_ID", "0"))
@@ -228,6 +228,9 @@ async def _run_apply(job, bot):
     if row := already_applied(job):  # e.g. Apply tapped twice while the first run was going
         await bot.send_message(CHAT_ID, f"You already applied to {job['company']} on {row['date']}.")
         return
+    if why := refusal(job):
+        await bot.send_message(CHAT_ID, f"I won't apply to {job['title']} @ {job['company']}: {why}.")
+        return
     set_status(job["id"], "applying")  # still this at startup = the bot stopped mid-application (resume_interrupted)
     await bot.send_message(CHAT_ID, f"Applying to {job['title']} @ {job['company']}…")
 
@@ -304,6 +307,8 @@ async def _run_apply(job, bot):
         reason = "I can't fill this site automatically" if status == "unsupported" else f"Couldn't finish: {error}"
         await bot.send_message(CHAT_ID, f"{reason}.\nFinish it here: {job['url']}\n"
                                         "Or fix the problem and tap Apply again.", reply_markup=done_button)
+    elif status == "refused":
+        await bot.send_message(CHAT_ID, f"I didn't submit {job['title']} @ {job['company']}: {job['refused']}.")
     elif status == "unconfirmed":
         await bot.send_message(CHAT_ID, f"{job['title']} @ {job['company']} may have gone through: check your email. "
                                         "I won't try it again by myself.", reply_markup=_may_be_sent(job))

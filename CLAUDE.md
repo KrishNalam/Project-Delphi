@@ -12,7 +12,7 @@ When the user says one of these, run it in this folder and report the result as 
 
 Saying the keyword IS the go-ahead to submit. An apply run can take up to three hours: start it in the background, and read
 `jobs/automation/runs/<today>.md` for the result. It also does the forms that need AgentSurf or a sign-in, so don't apply to
-leftover rows yourself. If it says a run is already going, report that and stop.
+leftover rows yourself. If it says a run is already going, report that and stop: nobody else may apply to those rows, by hand or with AgentSurf.
 
 ## Rules
 - Never apply outside `autoapply.py`: it holds the lock, the company lists and the record of what was sent.

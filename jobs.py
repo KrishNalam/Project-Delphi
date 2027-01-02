@@ -4,7 +4,7 @@
     .venv/bin/python jobs.py apply    # apply to the jobs on that list (autoapply.py)
     .venv/bin/python jobs.py go       # find, then apply
 
-Applying submits without asking you: Claude checks each filled form before it's sent. Only one apply run goes at a
+Applying submits without asking you: an agent looks at each filled form before it's sent. Only one apply run goes at a
 time; a second start says so and ends.
 """
 import logging
