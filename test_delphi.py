@@ -2,6 +2,8 @@
 import tempfile
 from pathlib import Path
 
+import testenv  # noqa: F401  first: keeps the tests off your real files
+
 import llm
 from apply import known_values
 from bot import parse_answers
@@ -23,6 +25,26 @@ def test_country_of():
     assert country_of("Idaho") == "usa"
     assert country_of("Cambridge, UK") == "other"
     assert country_of("Remote") is None
+
+
+def test_country_of_list_wording():
+    """How the GitHub lists write places: bare city abbreviations, and "Remote in X"."""
+    for place in ["NYC", "SF", "LA", "South SF", "Remote in USA", "Remote in US", "Remote (US)", "Remote in Texas"]:
+        assert country_of(place) == "usa", place
+    assert country_of("Remote in Canada") == "canada"
+    assert country_of("Remote") is None
+    for place in ["Remote in UK", "Remote in Germany", "Lagos, Nigeria"]:
+        assert country_of(place) == "other", place
+
+
+def test_keep_remote_with_country():
+    """Remote next to a country is remote in that country, not an unknown place that passes everywhere."""
+    us, ca = job(locations=["Remote", "United States"]), job(locations=["Remote", "Toronto, Canada"])
+    assert keep(us, ["usa"]) and not keep(us, ["canada"])
+    assert keep(ca, ["canada"]) and not keep(ca, ["usa"])
+    citizens = job(locations=["Remote", "United States"], sponsorship="U.S. Citizenship is Required")
+    assert not keep(citizens, ["canada", "usa"])
+    assert keep(job(locations=["Remote", "London, UK"]), ["canada"])  # still can't tell: kept
 
 
 def test_keep():
@@ -120,11 +142,11 @@ def test_known_values():
 
 def test_cost_tracking():
     assert abs(llm.cost_of("claude-haiku-5-5", 1_000_000, 0, 0, 1_000_000) - 0.60) < 1e-9
-    assert abs(llm.cost_of("claude-opus-5-5", 0, 1_000_000, 1_000_000, 0) - (5.00 + 0.20)) < 1e-9
+    assert abs(llm.cost_of("claude-opus-5-6", 0, 1_000_000, 1_000_000, 0) - (5.00 + 0.20)) < 1e-9
     path = Path(tempfile.mkdtemp()) / "usage.csv"
     usage = type("U", (), dict(input_tokens=1000, output_tokens=200, cache_creation_input_tokens=None,
                                cache_read_input_tokens=3000))
-    llm._log("map_fields", "claude-opus-5-5", usage, path)
+    llm._log("map_fields", "claude-opus-5-6", usage, path)
     llm._log("rank", "claude-haiku-5-5", usage, path)
     summary = llm.usage_summary(path)
     assert "Per form page: avg $0.0086 over 1" in summary and "Daily digest: avg $0.0002 over 1" in summary, summary
@@ -158,8 +180,9 @@ def test_rank_dedupes():
 
 
 def test_form_urls():
-    from apply import FORM_LINK, direct_url
-    from bot import fillable
+    from apply import FORM_LINK
+    from autoapply import fillable
+    from web import direct_url
     assert direct_url("https://careers.withwaymo.com/jobs?gh_jid=8306841") == \
         "https://boards.greenhouse.io/embed/job_app?token=8306841"
     assert direct_url("https://jobs.lever.co/x/1") == "https://jobs.lever.co/x/1"
@@ -275,21 +298,21 @@ def test_answers_commands():
 def test_sources_roll_over_and_warn():
     from datetime import datetime
 
-    import bot
+    import find
     import sources
     assert sources.repos(datetime(2027, 9, 1)) == [
         "SimplifyJobs/Summer2027-Internships", "SimplifyJobs/Summer2028-Internships",
         "vanshb03/Summer2027-Internships", "vanshb03/Summer2028-Internships"]
     store = {}
-    saved = bot.get_setting, bot.set_setting
-    bot.get_setting, bot.set_setting = (lambda k: store.get(k, {})), store.__setitem__
+    saved = find.get_setting, find.set_setting
+    find.get_setting, find.set_setting = (lambda k: store.get(k, {})), store.__setitem__
     try:
-        assert bot.check_sources([job(), job()]) == []  # first run: nothing to compare with
-        assert bot.check_sources([dict(job(), source="linkedin")]) == [
+        assert find.check_sources([job(), job()]) == []  # first run: nothing to compare with
+        assert find.check_sources([dict(job(), source="linkedin")]) == [
             "⚠️ test returned no jobs this time (it had 2 last time)."]
         assert store["source_counts"] == {"linkedin": 1}
     finally:
-        bot.get_setting, bot.set_setting = saved
+        find.get_setting, find.set_setting = saved
 
 
 def test_blocked():
@@ -368,7 +391,7 @@ def test_resume_interrupted():
          [f"apply:{waiting['id']}", f"skip:{waiting['id']}"]),
         # Might have gone through: no plain retry offered first.
         ("I restarted just after submitting Sending @ Acme. It may have gone through: check your email.",
-         [f"done:{sending['id']}", f"apply:{sending['id']}"])]), sent
+         [f"done:{sending['id']}", f"again:{sending['id']}"])]), sent
 
 
 def test_resume_variants():
@@ -430,7 +453,7 @@ def test_apply_command_takes_several_links():
 
 
 def test_describe():
-    from bot import describe
+    from autoapply import describe
     page = lambda title, *meta: f"<html><head><title>{title}</title>{''.join(meta)}</head>"  # noqa: E731
     assert describe("https://boards.greenhouse.io/embed/job_app?token=1",
                     page("Job Application for SWE Intern at Waymo")) == ("Waymo", "SWE Intern")
@@ -452,6 +475,32 @@ def test_describe():
     # Two careers pages with no usable HTML still differ, so one doesn't look like the other already applied.
     assert describe("https://soti.wd3.myworkdayjobs.com/x/job/Y/Software-Developer-Intern_R10620") == \
         ("Soti", "Software Developer Intern")
+
+
+def test_joblist():
+    """find adds rows, applying reads them and sets their status; companies you apply to yourself go elsewhere."""
+    import joblist
+    pick = lambda c, u, title="Intern": {  # noqa: E731
+        "company": c, "title": title, "locations": ["Toronto"], "url": u, "source": "t", "score": 8, "why": "fit"}
+    joblist.DIR.mkdir(exist_ok=True)
+    joblist.DISMISSED.write_text("https://gone.com/1  # closed\n")
+    jobs = [pick("Acme", "https://acme.com/1", "Dev | Intern"), pick("Hooli Labs", "https://hooli.com/1"),
+            pick("Hoolihan", "https://hoolihan.com/1"), pick("Old", "https://gone.com/1")]
+    try:
+        assert joblist.add(jobs) == (2, 1)  # Hoolihan isn't Hooli; the dismissed one goes nowhere
+        assert joblist.add(jobs) == (0, 0)  # nothing twice
+        assert "hooli.com/1" in joblist.YOURSELF_OUT.read_text() and "gone.com" not in joblist.OUT.read_text()
+        (acme, status), (other, _) = joblist.rows()
+        assert (acme["company"], acme["title"], acme["locations"], status) == (
+            "Acme", "Dev / Intern", ["Toronto"], "Not applied")
+        assert acme["id"] == _job("t", "Acme", "x", [], "https://acme.com/1?utm=x")["id"]  # the id the sources give it
+        assert joblist.set_status("https://acme.com/1", "Needs: a | b")
+        assert [s for _, s in joblist.rows()] == ["Needs: a / b", "Not applied"]
+        assert joblist.set_status(other["url"], None) and not joblist.set_status("https://x.com/9", "x")
+        assert [j["company"] for j, _ in joblist.rows()] == ["Acme"]
+    finally:
+        for path in (joblist.OUT, joblist.YOURSELF_OUT, joblist.DISMISSED):
+            path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

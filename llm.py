@@ -1,10 +1,12 @@
 """Every Claude call lives here, and each call's tokens and cost are logged to usage.csv.
 
 DELPHI_MODEL writes what employers see (form answers). DELPHI_FAST_MODEL does the cheap bulk
-work: ranking the daily list and pulling postings out of Quercus pages.
+work: ranking the daily list.
 """
 import csv
 import json
+import os
+import subprocess
 from datetime import datetime, timedelta
 from functools import cache
 
@@ -13,14 +15,19 @@ from pydantic import BaseModel
 
 from config import PROFILE, ROOT, env
 
-MODEL = env("DELPHI_MODEL", "claude-opus-5-5")
+MODEL = env("DELPHI_MODEL", "claude-opus-5-6")
 FAST_MODEL = env("DELPHI_FAST_MODEL", "claude-haiku-5-5")
 # $ per million tokens: (input, output, cache read). Cache writes cost 1.25x input.
+# From https://platform.claude.com/docs/en/about-claude/pricing on 2027-01-02.
 PRICES = {
+    "claude-opus-5-6": (4.00, 20.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
-    "claude-sonnet-5-5": (2.00, 10.00, 0.20),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
 }
+# "cli" runs the signed-in `claude` command (Claude subscription, no API key); "api" uses ANTHROPIC_API_KEY.
+BACKEND = env("DELPHI_BACKEND", "api")
 USAGE_CSV = ROOT / "usage.csv"
 USAGE_FIELDS = ["time", "kind", "model", "input", "cache_write", "cache_read", "output", "cost"]
 
@@ -52,6 +59,8 @@ def _ask(kind, prompt, schema, model=MODEL, effort=None, cached=""):
     content = [{"type": "text", "text": prompt}]
     if cached:
         content.insert(0, {"type": "text", "text": cached, "cache_control": {"type": "ephemeral"}})
+    if BACKEND == "cli":
+        return _ask_cli(kind, (cached + "\n\n" if cached else "") + prompt, schema, model)
     kwargs = {"output_config": {"effort": effort}} if effort else {}
     if not model.startswith("claude-haiku"):  # Haiku has no server-side fallback
         # If a safety classifier declines, the API retries on Anthropic's recommended fallback model.
@@ -63,6 +72,31 @@ def _ask(kind, prompt, schema, model=MODEL, effort=None, cached=""):
     if r.stop_reason == "refusal" or r.parsed_output is None:
         raise RuntimeError(f"Claude returned no usable output (stop_reason={r.stop_reason})")
     return r.parsed_output
+
+
+def _ask_cli(kind, prompt, schema, model):
+    """Same as _ask, through the Claude Code CLI on the user's subscription. Logged at $0 (covered by the plan)."""
+    cmd = ["claude", "-p", "--model", model, "--output-format", "json", "--tools", "",
+           "--json-schema", json.dumps(schema.model_json_schema())]
+    out = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=900, cwd="/tmp",
+                         env={k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"})
+    try:
+        r = json.loads(out.stdout)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"claude CLI failed: {out.stderr.strip()[-500:] or out.stdout[-500:]}")
+    if r.get("is_error") or r.get("structured_output") is None:
+        raise RuntimeError(f"Claude returned no usable output: {str(r.get('result'))[:300]}")
+    u = r.get("usage", {})
+    tokens = {"input": u.get("input_tokens", 0), "cache_write": u.get("cache_creation_input_tokens", 0),
+              "cache_read": u.get("cache_read_input_tokens", 0), "output": u.get("output_tokens", 0)}
+    new = not USAGE_CSV.exists()
+    with open(USAGE_CSV, "a", newline="") as f:
+        w = csv.DictWriter(f, USAGE_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow({"time": datetime.now().isoformat(timespec="seconds"), "kind": kind, "model": model + " (cli)",
+                    **tokens, "cost": 0})
+    return schema.model_validate(r["structured_output"])
 
 
 def spend_since(days, path=None):
@@ -81,8 +115,7 @@ def usage_summary(path=USAGE_CSV):
     month_ago = (datetime.now() - timedelta(days=30)).isoformat()
     lines = [f"Last 30 days: ${sum(float(r['cost']) for r in rows if r['time'] >= month_ago):.2f}  "
              f"(all time ${sum(float(r['cost']) for r in rows):.2f}, {len(rows)} calls)"]
-    for kind, name in [("rank", "Daily digest"), ("map_fields", "Per form page"), ("cover_letter", "Cover letter"),
-                       ("extract", "Quercus scan")]:
+    for kind, name in [("rank", "Daily digest"), ("map_fields", "Per form page"), ("cover_letter", "Cover letter")]:
         costs = [float(r["cost"]) for r in rows if r["kind"] == kind]
         if costs:
             lines.append(f"{name}: avg ${sum(costs) / len(costs):.4f} over {len(costs)}")
@@ -118,28 +151,6 @@ def rank(jobs, n):
     return [dict(jobs[p.index], score=p.score, why=p.why) for p in picks][:n]
 
 
-class Posting(BaseModel):
-    company: str
-    title: str
-    location: str
-    url: str
-
-
-class Postings(BaseModel):
-    postings: list[Posting]
-
-
-def extract_jobs(text):
-    """Job/internship postings mentioned in free text (Quercus pages and announcements)."""
-    return _ask("extract",
-                "Extract every job, internship or co-op posting from these course posts. Links appear as "
-                "'Title (url)'; use the posting's own link as url (empty string if none). Put the term type in the "
-                "title when the post groups jobs that way, e.g. 'Software Engineer I (Co-op, Winter 2027)'. "
-                "location: city and country if stated, else empty. Skip events, info sessions and workshops. "
-                "Return an empty list if there are no postings.\n\n" + text,
-                Postings, model=FAST_MODEL, effort="low").postings
-
-
 class Fill(BaseModel):
     index: int
     value: str
@@ -153,7 +164,9 @@ class FormPlan(BaseModel):
 def _applicant(answers):
     """The prompt prefix every form-filling call shares (so it's cached once for all of them): profile, resume, rules
     and saved answers. Job, posting and fields change and go after it."""
-    profile = {k: v for k, v in PROFILE.items() if k not in ("resume_text", "search_terms", "experience", "skills")}
+    profile = {k: v for k, v in PROFILE.items() if k not in (
+        "resume_text", "resume_text_file", "search_terms", "experience", "skills", "apply_notes", "never_apply",
+        "apply_yourself")}
     return (
         "You are filling out internship applications for this applicant.\n\n"
         f"Applicant profile: {json.dumps(profile, default=str)}\n\n"
@@ -182,7 +195,8 @@ def map_fields(job, fields, answers, posting=""):
     keep = ("index", "type", "label", "options", "required", "placeholder")
     return _ask(
         "map_fields",
-        f"Job: {job['title']} at {job['company']}.\n\n"
+        f"Job: {job['title']} at {job['company']}"
+        + (f", located in {'; '.join(job['locations'])}" if job.get("locations") else "") + ".\n\n"
         + (f"Job posting:\n{posting[:6000]}\n\n" if posting else "")
         + f"Form fields: {json.dumps([{k: f[k] for k in keep if k == 'index' or f.get(k)} for f in fields])}",
         FormPlan, cached=_applicant(answers))

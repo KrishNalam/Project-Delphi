@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ["3.10", "3.12"]
+        python: ["3.12"]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -15,5 +15,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m playwright install --with-deps chromium
       - run: command -v google-chrome || python -m playwright install chrome
+      - run: sudo apt-get install -y poppler-utils
       - run: python test_delphi.py
       - run: python test_forms.py
+      - run: python test_parts.py

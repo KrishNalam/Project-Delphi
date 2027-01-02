@@ -1,5 +1,6 @@
 """Rule-based filtering. Cheap and predictable, runs before any LLM call."""
 import re
+from urllib.parse import parse_qs, unquote, urlparse
 
 INTERN = re.compile(r"\bintern(ship)?s?\b|\bco-?op\b|\bstudent\b|\bplacement\b", re.I)
 # Simplify's own sponsorship tags, plus phrases in free-text descriptions (LinkedIn/Indeed).
@@ -40,13 +41,59 @@ def keep(job, countries, needs_us_sponsorship=True, degree=None, terms=()):
     us_ok = "usa" in countries and not (needs_us_sponsorship and (
         job["sponsorship"] in BAD_SPONSORSHIP or NO_SPONSOR.search(job["description"])))
     places = set(job["countries"])
-    return ("canada" in places and ca_ok) or ("usa" in places and us_ok) or (None in places and (ca_ok or us_ok))
+    # ["Remote", "United States"] is remote in the US: a place we can't tell only counts when no country is named.
+    unknown = None in places and not places & {"canada", "usa"}
+    return ("canada" in places and ca_ok) or ("usa" in places and us_ok) or (unknown and (ca_ok or us_ok))
 
 def blocked(job, terms):
     """The /block term that rules this job out: whole words of the company name ("amazon" covers Amazon Web
     Services) or of the title ("phd"). Else None."""
     company, title = (f" {block_term(job[k])} " for k in ("company", "title"))
     return next((t for t in terms if f" {t} " in company or f" {t} " in title), None)
+
+
+# Applicant systems: an employer's own job numbers are in the address.
+SYSTEMS = re.compile(r"(^|\.)(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkday(jobs|site)\.com|icims\.com"
+                      r"|jobvite\.com|recruitee\.com|teamtailor\.com|rippling\.com|dayforcehcm\.com|successfactors\.(com|eu)|sapsf\.\w+"
+                      r"|ns2cloud\.com|oraclecloud\.com|taleo\.net|ultipro\.(com|ca)|adp\.com|paylocity\.com|paycomonline\.net"
+                      r"|bamboohr\.com|breezy\.hr|applytojob\.com|pinpointhq\.com|personio\.(de|com)|eightfold\.ai|avature\.net"
+                      r"|phenompeople\.com|hirebridge\.com|njoyn\.com|gem\.com)$", re.I)
+# Those, form services and job boards. A page there belongs to the company that uses it: the service's own name,
+# in the address or on the page, says nothing about whose job it is. (Google's own jobs are on google.com and careers.google.com.)
+SERVICES = re.compile(r"(^|\.)((docs|forms|sites|drive)\.google\.com|forms\.gle|forms\.(office|microsoft)\.com|forms\.cloud\.microsoft"
+                      r"|(typeform|jotform|airtable|surveymonkey|formstack|cognitoforms|wufoo|zohopublic|zohorecruit|tally)\.(com|so)"
+                      r"|(linkedin|indeed|glassdoor|ziprecruiter|monster|joinhandshake|wellfound|builtin|otta|dice|talent|jobright"
+                      r"|welcometothejungle|eluta|jobbank)\.(com|ca|gc\.ca|ai)|simplify\.jobs|lnkd\.in)$|" + SYSTEMS.pattern, re.I)
+# ... and of those, the ones with the company in the path (jobs.lever.co/acme/...).
+IN_PATH = re.compile(r"(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkdaysite\.com|jobvite\.com"
+                     r"|recruitee\.com|rippling\.com|dayforcehcm\.com|eightfold\.ai|gem\.com)$", re.I)
+# What companies put around their name in an address: acmecareers.com, join-acme.com, company=acmeP (SuccessFactors).
+AROUND = (r"(?:join|workat|workfor|careers?(?:at)?|jobs?(?:at)?|lifeat|my|the)?",
+          r"(?:careers?|jobs?|hiring|recruit(?:ing|ment)?|talent|community|students?|campus|internships?|group|inc|corp|ltd|canada|usa?|global)*")
+
+
+def company_in(job, names):
+    """The name in `names` this job belongs to, else None: whole words of its company ("acme" covers Acme Robotics), of
+    the names its page gave itself (job["seen_as"]), or of its link's address, since a company read from a link can be
+    wrong."""
+    url = urlparse(job.get("url") or "")
+    host, query = (url.hostname or "").lower(), {k.lower(): v for k, v in parse_qs(url.query).items()}
+    service = SERVICES.search(host)
+    address = (host[:service.start()] if service else host).split(".")
+    if IN_PATH.search(host):
+        # /acme/..., or /en-US/recruiting/acme/...: the first part that's a name
+        address += [p for p in unquote(url.path).split("/")
+                    if p and not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?|recruiting|embed|api", p, re.I)][:1]
+    if service:  # Greenhouse embeds: ?for=acme. SuccessFactors: ?company=acmeP
+        address += query.get("for", []) + [re.sub(r"(?<=\w\w)(prod|[PT]\d?)$", "", c) for c in query.get("company", [])]
+        address += query.get("company", [])
+    words = [f" {block_term(t)} " for t in (job["company"], *(job.get("seen_as") or ()), *address)]
+    joined = [block_term(part).replace(" ", "") for part in address]
+    for n in names or ():
+        if (name := block_term(n)) and (any(f" {name} " in text for text in words) or any(
+                re.fullmatch(AROUND[0] + re.escape(name.replace(" ", "")) + AROUND[1], part) for part in joined)):
+            return n
+    return None
 
 
 def block_term(text):

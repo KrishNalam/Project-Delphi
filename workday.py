@@ -14,9 +14,10 @@ from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
 
-from apply import SUCCESS, _wait_count, fill_form, open_page, resume_path, settle
-from config import PROFILE, env
-from store import get_setting, set_setting, set_status
+from apply import (SUCCESS, Refused, Unanswered, _wait_count, fill_form, open_page, press_submit, resume_path,
+                   settle)
+from config import PROFILE, ROOT, env
+from store import get_setting, set_setting, unconfirmed
 
 log = logging.getLogger(__name__)
 WORKDAY = re.compile(r"\.myworkdayjobs\.com/|\.myworkdaysite\.com/")
@@ -63,9 +64,15 @@ async def _next_ready(page, timeout=60000):
 async def _next(page):
     """Save and Continue / Continue / Submit."""
     await _next_ready(page)
-    for automation_id in NEXT_IDS:
-        if await _visible(page, automation_id, 500):
-            return await _press(page, automation_id)
+    for attempt in range(2):
+        for automation_id in NEXT_IDS:
+            if await _visible(page, automation_id, 500):
+                return await _press(page, automation_id)
+        if attempt or "Something went wrong" not in await page.inner_text("body"):
+            break
+        await page.reload()  # Workday's own hiccup, mid-page too; the reload keeps the saved draft
+        await settle(page)
+        await _next_ready(page, 30000)
     raise RuntimeError("no Continue button on this page")
 
 
@@ -234,8 +241,7 @@ async def apply(job, ask, confirm, stuck):
                     await _next_ready(page)  # so the screenshot shows the summary, not a spinner
                     if not await confirm(await page.screenshot(full_page=True)):
                         return "cancelled"
-                    set_status(job["id"], "submitting")  # from here a restart can't tell whether it went through
-                    await _next(page)  # labelled Submit on this page
+                    await press_submit(page, job, _next)  # labelled Submit on this page
                     await page.wait_for_timeout(4000)
                     if SUCCESS.search(await page.inner_text("body")):
                         return "submitted"
@@ -267,9 +273,20 @@ async def apply(job, ask, confirm, stuck):
                 if await _step(page) == step:
                     raise RuntimeError(f"still on '{step}' after Save and Continue")
             raise RuntimeError(f"no Review page after {MAX_PAGES} pages")
+        except Refused as e:
+            job["refused"] = str(e)
+            return "refused"
+        except Unanswered as e:
+            reason = str(e)
         except asyncio.TimeoutError:  # a question or the Submit check went unanswered for hours (asyncio's, not Playwright's)
             reason = f"No answer from you for {env('ANSWER_TIMEOUT_HOURS', '6')} hours, so I stopped here"
         except Exception as e:
             log.exception("workday %s", job["url"])
             reason = f"Workday: {str(e)[:300]}"
-        return "manual" if await stuck(reason, await page.screenshot(full_page=True)) else "handoff"
+            with contextlib.suppress(Exception):  # the page as it was, for debugging the filler (applications/ is gitignored)
+                debug = ROOT / "applications" / f"stuck-{re.sub(r'[^A-Za-z0-9]+', '-', job['company'])[:40]}.html"
+                debug.parent.mkdir(exist_ok=True)
+                debug.write_text(await page.content())
+        if await stuck(reason, await page.screenshot(full_page=True)):
+            return "manual"
+        return "unconfirmed" if unconfirmed(job) else "handoff"

@@ -1,4 +1,4 @@
-"""Fill out (and submit) an application in a real browser with Playwright.
+"""Fill out (and submit) an application in a real browser with Playwright. Started through autoapply.py.
 
 Greenhouse, Lever, Ashby and Workable forms are handled here; Workday in workday.py, which reuses
 fill_form(). Anything else (iCIMS, Oracle, ...) is handed back to you as a link.
@@ -19,7 +19,8 @@ from playwright.async_api import async_playwright
 
 import llm
 from config import PROFILE, ROOT, env
-from store import canonical, set_status
+from store import canonical, not_sent, submitting, unconfirmed
+from web import company_names, direct_url
 
 log = logging.getLogger(__name__)
 ANSWERS = ROOT / "answers.json"  # label -> your answer, reused on every later form
@@ -166,19 +167,10 @@ def apply_url(url):
     return url
 
 
-GH_JID = re.compile(r"[?&]gh_jid=(\d+)")
 # A link to one posting's form (not a whole job board) on a site we can fill, Workday included.
 FORM_LINK = re.compile(r"greenhouse\.io/(\S*/jobs/\d+|embed/job_app\?\S*token=\d+)|jobs\.lever\.co/[^/]+/[0-9a-f-]{36}"
                        r"|jobs\.ashbyhq\.com/[^/]+/[0-9a-f-]{36}|apply\.workable\.com/[^/]+/j/\w+"
                        r"|\.myworkday(jobs|site)\.com/\S+/job/")
-
-
-def direct_url(url):
-    """Career pages that embed Greenhouse name the job with ?gh_jid=123; Greenhouse redirects its embed link for that
-    id to the form itself (careers.withwaymo.com/jobs?gh_jid=8306841 -> job-boards.greenhouse.io/embed/...)."""
-    if match := GH_JID.search(url):
-        return f"https://boards.greenhouse.io/embed/job_app?token={match[1]}"
-    return url
 
 
 async def embedded_form(url):
@@ -200,6 +192,10 @@ async def embedded_form(url):
     return forms.pop() if len(forms) == 1 else None  # several = a list of jobs, not this one
 
 
+class Unanswered(Exception):
+    """A question only the user can answer. Its text is what the job is then marked with."""
+
+
 def load_answers():
     return json.loads(ANSWERS.read_text()) if ANSWERS.exists() else {}
 
@@ -218,6 +214,8 @@ def resume_path(job=None):
     """The resume for this job: the first `resumes:` variant with one of its keywords in the job title, else
     resume_pdf."""
     title = f" {re.sub(r'[^a-z0-9+#]+', ' ', job['title'].lower())} " if job else ""
+    if job and job.get("resume"):  # this form's own file: resume and transcript in one PDF
+        return Path(job["resume"])
     chosen = next((v["pdf"] for v in PROFILE.get("resumes") or []
                    if any(f" {re.sub(r'[^a-z0-9+#]+', ' ', k.lower()).strip()} " in title
                           for k in v.get("keywords", []))), None)
@@ -274,7 +272,10 @@ async def _open_dropdown(page, el):
 
 
 # Pages keep closed menus (e.g. the phone-number country picker) in the DOM, so only visible choices count.
-OPTIONS = "[role=option], [data-automation-id=promptOption]"
+# Workday also marks the chips of a prompt's current choice (e.g. "Canada (+1)" under Phone Code) as promptOption;
+# those sit in a selectinputlist and are not choices of the dropdown being opened.
+OPTIONS = ("[role=option]:not([data-uxi-widget-type=selectinputlist] *), "
+           "[data-automation-id=promptOption]:not([data-uxi-widget-type=selectinputlist] *)")
 MAX_OPTIONS = 60  # longer lists (countries, schools) are search boxes: the value gets typed and matched instead
 
 
@@ -345,6 +346,8 @@ async def _fill(page, field, value):
         option = options.filter(has_text=re.compile(re.escape(value.strip()[:30]), re.I))
         try:
             await (exact if await exact.count() else option).first.click(timeout=4000)
+            if field.get("workday") or "myworkday" in page.url:
+                await _pick_sublist(page, el, field)
         except Exception:
             # Enter picks the top suggestion of a search box (a city). Not when the choices were known up front and
             # none matched (it'd pick an arbitrary one), nor with no list open (it'd submit the whole form).
@@ -405,6 +408,22 @@ async def _fill(page, field, value):
             await el.fill(digits[0].replace(",", "").rstrip("."))
 
 
+async def _pick_sublist(page, el, field):
+    """Workday prompts can be two-level ("Social Network / Job Board" > "LinkedIn"): picking a category opens its
+    own list and selects nothing. Pick the saved answer there (field["hint"]), else the first entry."""
+    await page.wait_for_timeout(1500)
+    chips = el.locator("xpath=..").locator("[data-automation-id=promptAriaInstruction]")
+    if await chips.count() and not re.match(r"^\s*0 ", await chips.first.inner_text()) \
+            and "selected" in (await chips.first.inner_text()):
+        return  # something is selected: one-level prompt
+    sub = page.locator(OPTIONS).filter(visible=True)
+    if not await sub.count():
+        return
+    hint = (field.get("hint") or "").strip()
+    pick = sub.filter(has_text=re.compile(rf"^\s*{re.escape(hint)}\s*$", re.I)) if hint else sub
+    await (pick if hint and await pick.count() else sub).first.click(timeout=4000)
+
+
 def _norm(label):
     return re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
 
@@ -432,6 +451,8 @@ def known_values(fields, answers):
         answer = saved.get(label) if label else None  # unlabelled fields share no question
         if answer and (not f["options"] or answer.lower() in (o.lower() for o in f["options"])):
             values[f["index"]] = answer
+        elif answer:  # e.g. "LinkedIn" under Workday's "Social Network / Job Board": used to pick in the sub-list
+            f["hint"] = answer
     return values
 
 
@@ -475,6 +496,8 @@ async def _fill_fields(page, job, ask, fields, todo, answers):
             if fields[i]["label"]:  # saved for next time under its question; an unlabelled one has none
                 new[fields[i]["label"]] = reply
         answers.update(save_answers(new))
+    # What was filled in, for whoever checks the form before Submit: long answers are cut off in the screenshot.
+    job.setdefault("fills", []).extend({"q": fields[i]["label"], "a": value} for i, value in values.items())
     for i, value in values.items():
         try:
             await _fill(page, fields[i], value)
@@ -536,7 +559,7 @@ def _file_kind(field):
     text = f"{field['label']} {field['name']}"
     # Resume before cover: "Resume or cover letter" is the one upload, and the resume is what it must get.
     for kind, pattern in [("autofill", r"autofill"), ("resume", r"resume|\bcv\b|curriculum"), ("cover", r"cover"),
-                          ("transcript", r"transcript")]:
+                          ("transcript", r"transcript|grade report|grades|academic record")]:
         if re.search(pattern, text, re.I):
             return kind
     return "other"
@@ -635,12 +658,16 @@ async def _submit(page):
     await page.wait_for_timeout(6000)
 
 
-async def why_not_submitted(page):
-    """After a Submit that didn't confirm: a visible CAPTCHA challenge, or the form's own error messages."""
+# The form's own "fix this field" messages. Anything vaguer ("something went wrong") may have reached the company.
+REJECTED = re.compile(r"required|invalid|not valid|missing|blank|too (long|short|large)|"
+                      r"(please|must) (enter|fill|select|choose|complete|provide|answer|upload|attach|be)", re.I)
+VAGUE = re.compile(r"went wrong|try again|server|network|already", re.I)
+
+
+async def _complaints(page):
+    """(is a CAPTCHA challenge open, the error messages on the page)."""
     captcha = page.locator('iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com"][src*="challenge"], '
                            'iframe[title*="challenge" i]').filter(visible=True)
-    if await captcha.count():
-        return "a CAPTCHA came up after Submit, so it needs you"
     errors = page.locator('[role=alert], [aria-live=assertive], [class*="error" i]:not(:has(*)), '
                           '[class*="invalid" i]:not(:has(*))').filter(visible=True)
     texts = []
@@ -648,20 +675,40 @@ async def why_not_submitted(page):
         text = " ".join(text.split())
         if 2 < len(text) < 200 and text not in texts:
             texts.append(text)
-    if texts:
-        return "the form wasn't accepted: " + "; ".join(texts[:4])
-    return "I clicked Submit but couldn't confirm it went through (often a CAPTCHA or a rejected field)"
+    return bool(await captcha.count()), texts
 
 
-async def _verify_email(page, ask, before):
+async def before_submit(page):
+    """What the page shows right before Submit is pressed: only what comes up after that says anything about it."""
+    captcha, errors = await _complaints(page)
+    return {"captcha": captcha, "errors": errors, "labels": {f["label"] for f in await page.evaluate(EXTRACT_JS)}}
+
+
+async def why_not_submitted(page, before):
+    """After a Submit that didn't confirm: (why, whether the page shows that nothing was sent). Only a CAPTCHA
+    challenge that came up after it, or the form still there with new messages about its fields, means it wasn't.
+    When in doubt it may have been sent."""
+    captcha, errors = await _complaints(page)
+    if captcha and not before["captcha"]:
+        return "a CAPTCHA came up after Submit, so it needs you", True
+    if texts := [t for t in errors if t not in before["errors"]]:
+        form = await page.get_by_role("button", name=SUBMIT).filter(visible=True).count()
+        refused = bool(form) and any(map(REJECTED.search, texts)) and not any(map(VAGUE.search, texts))
+        return "the form wasn't accepted: " + "; ".join(texts[:4]), refused
+    return "I clicked Submit but couldn't confirm it went through (often a CAPTCHA or a rejected field)", False
+
+
+async def _verify_email(page, job, ask, before):
     """If the site emailed a code to confirm the application, ask for it, type it in and submit again.
-    The code goes in one box, or one character per box. False if no code was asked for. `before` is the labels the
-    form had before Submit: only boxes that appeared since count (else a rejected form could be submitted twice)."""
+    The code goes in one box, or one character per box. Returns what the page showed before that second Submit, or
+    None if no code was asked for. `before` is before_submit(): only boxes that appeared since count (else a rejected
+    form could be submitted twice)."""
     boxes = [f for f in await read_fields(page)
-             if f["type"] in ("text", "tel", "number") and f["label"] not in before
+             if f["type"] in ("text", "tel", "number") and f["label"] not in before["labels"]
              and CODE.search(f"{f['label']} {f['placeholder']}")]
     if not boxes:
-        return False
+        return None
+    not_sent(job)  # the site holds it until the code is in
     host = re.sub(r"^www\.", "", re.sub(r"^https?://([^/]+).*", r"\1", page.url))
     (code,) = await ask([f"{host} emailed a verification code to {PROFILE.get('email', 'your email')}. "
                          "Reply with the code."])
@@ -671,15 +718,30 @@ async def _verify_email(page, ask, before):
     parts = [code] if len(boxes) == 1 else list(code)
     for box, part in zip(boxes, parts):
         await page.locator(f'[data-delphi="{box["index"]}"]').fill(part)
-    await _submit(page)
-    return True
+    before = await before_submit(page)
+    await press_submit(page, job, _submit)
+    return before
+
+
+class Refused(Exception):
+    """This job must not be sent (any more). Nothing was pressed."""
+
+
+async def press_submit(page, job, press):
+    """The one place where Submit is pressed: checked and put on record in one step right before it."""
+    job["seen_as"] = sorted({*(job.get("seen_as") or ()), *company_names(page.url, await page.content())})
+    if why := submitting(job, form_url=page.url):
+        raise Refused(why)
+    await press(page)
 
 
 async def apply(job, ask, confirm, stuck):
-    """Fill and submit. Returns 'submitted', 'cancelled', 'unsupported', 'manual' (you finished it) or 'handoff'.
+    """Fill and submit. Returns 'submitted', 'cancelled', 'unsupported', 'manual' (you finished it), 'handoff'
+    (not sent), 'refused' (must not be sent, see job["refused"]) or 'unconfirmed' (Submit was pressed, but the site
+    never said it went through).
 
-    Async callbacks into the Telegram bot: ask(questions) -> answers, confirm(png) -> bool, and
-    stuck(reason, png) -> bool when the bot can't finish (True = you finished it yourself).
+    Async callbacks into the caller: ask(questions) -> answers, confirm(png) -> bool, and
+    stuck(reason, png) -> bool when it can't be finished here (True = you finished it yourself).
     """
     if not SUPPORTED.search(job["url"]):
         return "unsupported"
@@ -687,24 +749,36 @@ async def apply(job, ask, confirm, stuck):
     async with async_playwright() as p:
         page = await open_page(p, apply_url(job["url"]))
         try:
-            if not (fields := await fill_form(page, job, ask, resume)):
+            if not await fill_form(page, job, ask, resume):
                 raise RuntimeError("found no form fields on the page")
             if not await confirm(await page.screenshot(full_page=True)):
                 return "cancelled"
-            set_status(job["id"], "submitting")  # from here a restart can't tell whether it went through
-            await _submit(page)
+            before = await before_submit(page)
+            await press_submit(page, job, _submit)
             if SUCCESS.search(await page.inner_text("body")):
                 return "submitted"
-            if await _verify_email(page, ask, {f["label"] for f in fields}) and SUCCESS.search(await page.inner_text("body")):
-                return "submitted"
-            reason = await why_not_submitted(page)
+            if second := await _verify_email(page, job, ask, before):
+                before = second
+                if SUCCESS.search(await page.inner_text("body")):
+                    return "submitted"
+            reason, nothing_sent = await why_not_submitted(page, before)
             reason = reason[0].upper() + reason[1:]
+            if nothing_sent:
+                not_sent(job)
+        except Refused as e:
+            job["refused"] = str(e)
+            return "refused"
+        except Unanswered as e:
+            reason = str(e)
         except asyncio.TimeoutError:  # a question or the Submit check went unanswered for hours (asyncio's, not Playwright's)
             reason = f"No answer from you for {env('ANSWER_TIMEOUT_HOURS', '6')} hours, so I stopped here"
         except Exception as e:
             log.exception("applying to %s", job["url"])
             reason = f"Something broke while filling the form: {str(e)[:300]}"
-        return "manual" if await stuck(reason, await page.screenshot(full_page=True)) else "handoff"
+        if await stuck(reason, await page.screenshot(full_page=True)):
+            return "manual"
+        return "unconfirmed" if unconfirmed(job) else "handoff"
+
 
 if __name__ == "__main__":
     print(json.dumps(asyncio.run(fields_of(sys.argv[1])), indent=1))

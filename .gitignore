@@ -1,11 +1,22 @@
-.env
-profile.yaml
-answers.json
-applied.csv
-usage.csv
-delphi.db
-.venv/
-__pycache__/
+# This repo is public: nothing personal is ever committed.
+.env*
+!.env.example
 .vncpass
+profile*.yaml
+!profile.example.yaml
+answers.json*
+*.csv*
+*.db*
+*.pdf
+*.bak*
 cover_letters/
 applications/
+# the job lists, the reports and the lock; only the 08:00 script is code
+jobs/*
+!jobs/automation/
+jobs/automation/*
+!jobs/automation/daily.sh
+
+.venv*/
+.browsers/
+__pycache__/
