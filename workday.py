@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 import re
+from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
@@ -63,9 +64,15 @@ async def _next_ready(page, timeout=60000):
 async def _next(page):
     """Save and Continue / Continue / Submit."""
     await _next_ready(page)
-    for automation_id in NEXT_IDS:
-        if await _visible(page, automation_id, 500):
-            return await _press(page, automation_id)
+    for attempt in range(2):
+        for automation_id in NEXT_IDS:
+            if await _visible(page, automation_id, 500):
+                return await _press(page, automation_id)
+        if attempt or "Something went wrong" not in await page.inner_text("body"):
+            break
+        await page.reload()  # Workday's own hiccup, mid-page too; the reload keeps the saved draft
+        await settle(page)
+        await _next_ready(page, 30000)
     raise RuntimeError("no Continue button on this page")
 
 
@@ -272,4 +279,7 @@ async def apply(job, ask, confirm, stuck):
         except Exception as e:
             log.exception("workday %s", job["url"])
             reason = f"Workday: {str(e)[:300]}"
+            with contextlib.suppress(Exception):  # the page as it was, for debugging the filler (applications/ is gitignored)
+                debug = Path(__file__).parent / "applications" / f"stuck-{re.sub(r'[^A-Za-z0-9]+', '-', job['company'])[:40]}.html"
+                debug.write_text(await page.content())
         return "manual" if await stuck(reason, await page.screenshot(full_page=True)) else "handoff"

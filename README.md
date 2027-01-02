@@ -13,9 +13,9 @@ sources ─► filter ─► rank (Claude) ─► Telegram digest ─► [Apply]
 
 | What | Where |
 |---|---|
-| Sources: SimplifyJobs + vanshb03 Summer internship lists (moves to next year's by itself), LinkedIn + Indeed (python-jobspy), Quercus pages and announcements | `sources.py` |
+| Sources: SimplifyJobs + vanshb03 Summer internship lists (moves to next year's by itself), LinkedIn + Indeed (python-jobspy) | `sources.py` |
 | Rules: internship/co-op titles, Canada/USA toggle, drops US postings that won't sponsor, other-degree (PhD-only) and other-term postings, `/block`ed companies | `filters.py` |
-| Claude: ranking, Quercus extraction, mapping form fields to your profile | `llm.py` |
+| Claude: ranking, mapping form fields to your profile | `llm.py` |
 | Browser autofill for Greenhouse, Lever, Ashby, Workable (and company pages that embed them) | `apply.py` |
 | Workday: account, sign-in, then the wizard page by page | `workday.py` |
 | Telegram bot, digest schedule, apply queue | `bot.py` |
@@ -96,7 +96,7 @@ company + title so reposts are caught. Add rows by hand for applications you sen
 ## Cost
 
 Every Claude call is logged to `usage.csv` (tokens and dollars); `/cost` summarizes it.
-Ranking and Quercus scanning use Haiku at low effort on a keyword-shortlisted 60 jobs. Form
+Ranking uses Haiku at low effort on a keyword-shortlisted 60 jobs. Form
 filling and cover letters use Opus, but only for fields that aren't already known from your profile or saved
 answers, and the profile + resume part of that prompt is cached.
 

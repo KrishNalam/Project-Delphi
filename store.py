@@ -119,10 +119,12 @@ def applied_rows(path=None):
 
 
 def already_applied(job, path=None):
-    """The applied.csv row for this job (same URL, or same company + title), else None."""
-    key, url = _key(job["company"], job["title"]), canonical(job["url"])
+    """The applied.csv row for this job (same URL, or same company + title), else None.
+    A row with no URL stands for every posting from that company."""
+    key, url, company = _key(job["company"], job["title"]), canonical(job["url"]), _key(job["company"], "")
     for row in applied_rows(path):
-        if row["status"] in DONE and (canonical(row["url"]) == url or _key(row["company"], row["title"]) == key):
+        if row["status"] in DONE and (canonical(row["url"]) == url or _key(row["company"], row["title"]) == key
+                                      or (not row["url"].strip() and _key(row["company"], "") == company)):
             return row
     return None
 

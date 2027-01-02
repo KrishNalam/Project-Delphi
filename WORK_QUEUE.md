@@ -8,7 +8,7 @@ Status keys: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked (say
 ## Now: to get it running on this server
 
 - [ ] Fill `.env` (from `.env.example`): `ANTHROPIC_API_KEY`, `TELEGRAM_BOT_TOKEN`, `WORKDAY_PASSWORD`, optional
-      `CANVAS_TOKEN`, `DIGEST_HOUR`, `CONFIRM_BEFORE_SUBMIT`, `COVER_LETTER`, `ANSWER_TIMEOUT_HOURS`.
+      `DIGEST_HOUR`, `CONFIRM_BEFORE_SUBMIT`, `COVER_LETTER`, `ANSWER_TIMEOUT_HOURS`.
 - [ ] Fill `profile.yaml` (from `profile.example.yaml`), including `resume_pdf`, `resume_text`, `work_auth`,
       and optionally `degree_level`, `terms`, `resumes:`, `transcript_pdf`.
 - [ ] `.venv/bin/python bot.py`, send `/start` to the bot, put the chat id in `.env` as `TELEGRAM_CHAT_ID`, Ctrl-C.

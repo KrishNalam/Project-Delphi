@@ -274,7 +274,10 @@ async def _open_dropdown(page, el):
 
 
 # Pages keep closed menus (e.g. the phone-number country picker) in the DOM, so only visible choices count.
-OPTIONS = "[role=option], [data-automation-id=promptOption]"
+# Workday also marks the chips of a prompt's current choice (e.g. "Canada (+1)" under Phone Code) as promptOption;
+# those sit in a selectinputlist and are not choices of the dropdown being opened.
+OPTIONS = ("[role=option]:not([data-uxi-widget-type=selectinputlist] *), "
+           "[data-automation-id=promptOption]:not([data-uxi-widget-type=selectinputlist] *)")
 MAX_OPTIONS = 60  # longer lists (countries, schools) are search boxes: the value gets typed and matched instead
 
 
@@ -345,6 +348,8 @@ async def _fill(page, field, value):
         option = options.filter(has_text=re.compile(re.escape(value.strip()[:30]), re.I))
         try:
             await (exact if await exact.count() else option).first.click(timeout=4000)
+            if field.get("workday") or "myworkday" in page.url:
+                await _pick_sublist(page, el, field)
         except Exception:
             # Enter picks the top suggestion of a search box (a city). Not when the choices were known up front and
             # none matched (it'd pick an arbitrary one), nor with no list open (it'd submit the whole form).
@@ -405,6 +410,22 @@ async def _fill(page, field, value):
             await el.fill(digits[0].replace(",", "").rstrip("."))
 
 
+async def _pick_sublist(page, el, field):
+    """Workday prompts can be two-level ("Social Network / Job Board" > "LinkedIn"): picking a category opens its
+    own list and selects nothing. Pick the saved answer there (field["hint"]), else the first entry."""
+    await page.wait_for_timeout(1500)
+    chips = el.locator("xpath=..").locator("[data-automation-id=promptAriaInstruction]")
+    if await chips.count() and not re.match(r"^\s*0 ", await chips.first.inner_text()) \
+            and "selected" in (await chips.first.inner_text()):
+        return  # something is selected: one-level prompt
+    sub = page.locator(OPTIONS).filter(visible=True)
+    if not await sub.count():
+        return
+    hint = (field.get("hint") or "").strip()
+    pick = sub.filter(has_text=re.compile(rf"^\s*{re.escape(hint)}\s*$", re.I)) if hint else sub
+    await (pick if hint and await pick.count() else sub).first.click(timeout=4000)
+
+
 def _norm(label):
     return re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
 
@@ -432,6 +453,8 @@ def known_values(fields, answers):
         answer = saved.get(label) if label else None  # unlabelled fields share no question
         if answer and (not f["options"] or answer.lower() in (o.lower() for o in f["options"])):
             values[f["index"]] = answer
+        elif answer:  # e.g. "LinkedIn" under Workday's "Social Network / Job Board": used to pick in the sub-list
+            f["hint"] = answer
     return values
 
 

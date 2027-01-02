@@ -63,7 +63,7 @@ def check_sources(found):
 
 def find_jobs():
     countries = get_setting("countries")
-    found = sources.github_repos() + sources.jobspy_jobs(countries) + sources.canvas_jobs()
+    found = sources.github_repos() + sources.jobspy_jobs(countries)
     source_warnings[:] = check_sources(found)
     fresh, blocks = {}, get_setting("blocked")
     for job in found:
@@ -808,8 +808,6 @@ def check():
             problems.append(str(e))
     if not env("WORKDAY_PASSWORD"):
         notes.append("WORKDAY_PASSWORD is empty, so Workday postings (most big companies) will fail to start")
-    if env("CANVAS_TOKEN"):
-        notes.append("Quercus scanning on")
     try:
         with sync_playwright() as p:
             p.chromium.launch(**apply.browser_options()).close()
