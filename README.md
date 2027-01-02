@@ -53,9 +53,10 @@ search and then runs `jobs.py apply`.
   know turns the row into `Needs: …`.
 - **Never twice.** The last check and the record in `applied.csv` (`unconfirmed`) are one locked step right before Submit is
   pressed. The record goes only if a message that came up afterwards shows that nothing was sent. A job is the
-  same if its link is, apart from tracking, or if company, title and city are. With the same company and title but nothing
-  that tells two jobs apart, the row becomes `Needs: you, may be the same job…`. Such a job isn't tried again: check your email, then
-  `autoapply.py mark <link> submitted`, or `not-sent` to allow another try.
+  same if its link or its form's address is, apart from tracking, or if company, title and city are. With the same company
+  and title in another city, only another job number in the employer's own applicant system makes it another job. A job
+  board's number doesn't: the row becomes `Needs: you, may be the same job…`. An unconfirmed job isn't tried again: check your
+  email, then `autoapply.py mark <link> submitted`, or `not-sent` to allow another try.
 - **Proof.** Every form is looked at before it's sent, AgentSurf's too: without a fresh picture `autoapply.py` says no.
   `applications/` keeps those pictures, `jobs/automation/runs/` a report per day,
   `usage.csv` the cost of each Claude call. Add rows to `applied.csv` for applications you sent yourself.

@@ -101,11 +101,13 @@ def company_names(url, html):
     """Every name a posting's or form's own page gives its company: title, og:site_name, and the job data for search
     engines. A company read from a link or a listing can be wrong, so the never-apply list is checked against these.
     On a form service or job board the page's own name is that service's ("Google Docs"), so there only the job's data
-    and a title that names the company count."""
+    and a title that names the company count. Workday and iCIMS pages can carry the company's name there."""
     site = re.findall(r'<meta[^>]+property="og:site_name"[^>]*content="([^"]*)"', html, re.I)
     names = [describe(url, html)[0]] if html else []
     if SERVICES.search(host := urlparse(url).hostname or ""):
         names = [n for n in names if n not in site and block_term(n).replace(" ", "") not in host.replace("-", "")]
+        if re.search(r"(^|\.)(myworkday(jobs|site)|icims)\.com$", host):
+            names += [n for n in site if not re.match(r"(workday|icims)\b", n.strip(), re.I)]
     else:
         names += site
     for data in re.findall(r'"hiringOrganization"\s*:\s*(\{.{0,1000}|"[^"]*")', html, re.S):

@@ -37,9 +37,11 @@ Stop after 15 submissions or about 2.5 hours.
 1. Read the posting. If it's closed, or the notes rule it out, delete its row, add its link to
    `{{ROOT}}/jobs/dismissed.txt` with a `# reason`, and put it in the report.
 2. Look in `{{ROOT}}/applied.csv` for the same company with a similar title: the same job can have another link and a slightly
-   other name. `fill` prints `SIMILAR` lines for the ones it finds. Go on only if it's clearly another job (another team, city,
-   term or requisition number). If you aren't sure, don't apply: mark it "Needs: you, may be the same job as the one applied
-   to on <date>".
+   other name. `fill` prints `SIMILAR` lines for the ones it finds. Go on only if it's clearly another job: another team, term, or
+   requisition number of the employer's own. Another city isn't by itself a reason to go on, and neither is another number on
+   a job board (LinkedIn, Indeed): one job is often posted once per city. The `form` column has the address of the form that
+   was sent: the same form is the same job. If you aren't sure, don't apply: mark it "Needs: you, may be the same job as the
+   one applied to on <date>".
 3. Fill the form, in the background: `APPLY fill "<link>"`. If the posting wants resume and transcript in one file, add
    `--with-transcript`. Watch its output:
    - `WORK <folder>`: where this job's files are. Every job has its own.

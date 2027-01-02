@@ -730,7 +730,7 @@ class Refused(Exception):
 async def press_submit(page, job, press):
     """The one place where Submit is pressed: checked and put on record in one step right before it."""
     job["seen_as"] = sorted({*(job.get("seen_as") or ()), *company_names(page.url, await page.content())})
-    if why := submitting(job):
+    if why := submitting(job, form_url=page.url):
         raise Refused(why)
     await press(page)
 

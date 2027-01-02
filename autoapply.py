@@ -249,7 +249,8 @@ async def _fill(job, url, work, with_transcript):
     print("JOB", form["company"], "|", form["title"], "|", form["url"], flush=True)
     print("WORK", work, flush=True)
     for row in similar(form):
-        print("SIMILAR already applied on", row["date"], "|", row["company"], "|", row["title"], "|", row["url"], flush=True)
+        print("SIMILAR already applied on", row["date"], "|", row["company"], "|", row["title"], "|", row["url"],
+              *(["| form", row["form"]] if row.get("form") else []), flush=True)
     joblist.set_status(url, joblist.TRYING)
     if with_transcript:
         form["resume"] = both_in_one()
@@ -375,7 +376,7 @@ def mark(url, status, *more):
         keep_pictures(job, paths)
         print("OK, submit it now, once. Then mark it submitted, or not-sent if the page shows that nothing was sent.")
     elif status == "submitted":
-        if (row := already_applied(job)) and not unconfirmed(job):
+        if (row := already_applied(job, sure=True)) and not unconfirmed(job):
             print(f"Already in applied.csv ({row['date']}, {row['status']}).")
             return 0
         finish(job, url, "submitted")

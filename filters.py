@@ -52,23 +52,24 @@ def blocked(job, terms):
     return next((t for t in terms if f" {t} " in company or f" {t} " in title), None)
 
 
-# Form services, job boards and applicant systems. A page there belongs to the company that uses it: the service's own name,
-# in the address or on the page, says nothing about whose job it is. (Google's own jobs are on google.com and careers.google.com.)
-SERVICES = re.compile(r"(^|\.)((docs|forms|sites|drive)\.google\.com|forms\.gle|forms\.(office|microsoft)\.com|forms\.cloud\.microsoft"
-                      r"|(typeform|jotform|airtable|surveymonkey|formstack|cognitoforms|wufoo|zohopublic|zohorecruit|tally)\.(com|so)"
-                      r"|(linkedin|indeed|glassdoor|ziprecruiter|monster|joinhandshake|wellfound|builtin|otta|dice|talent|jobright"
-                      r"|welcometothejungle|eluta|jobbank)\.(com|ca|gc\.ca|ai)|simplify\.jobs|lnkd\.in"
-                      r"|greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkday(jobs|site)\.com|icims\.com"
+# Applicant systems: an employer's own job numbers are in the address.
+SYSTEMS = re.compile(r"(^|\.)(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkday(jobs|site)\.com|icims\.com"
                       r"|jobvite\.com|recruitee\.com|teamtailor\.com|rippling\.com|dayforcehcm\.com|successfactors\.(com|eu)|sapsf\.\w+"
                       r"|ns2cloud\.com|oraclecloud\.com|taleo\.net|ultipro\.(com|ca)|adp\.com|paylocity\.com|paycomonline\.net"
                       r"|bamboohr\.com|breezy\.hr|applytojob\.com|pinpointhq\.com|personio\.(de|com)|eightfold\.ai|avature\.net"
                       r"|phenompeople\.com|hirebridge\.com|njoyn\.com|gem\.com)$", re.I)
+# Those, form services and job boards. A page there belongs to the company that uses it: the service's own name,
+# in the address or on the page, says nothing about whose job it is. (Google's own jobs are on google.com and careers.google.com.)
+SERVICES = re.compile(r"(^|\.)((docs|forms|sites|drive)\.google\.com|forms\.gle|forms\.(office|microsoft)\.com|forms\.cloud\.microsoft"
+                      r"|(typeform|jotform|airtable|surveymonkey|formstack|cognitoforms|wufoo|zohopublic|zohorecruit|tally)\.(com|so)"
+                      r"|(linkedin|indeed|glassdoor|ziprecruiter|monster|joinhandshake|wellfound|builtin|otta|dice|talent|jobright"
+                      r"|welcometothejungle|eluta|jobbank)\.(com|ca|gc\.ca|ai)|simplify\.jobs|lnkd\.in)$|" + SYSTEMS.pattern, re.I)
 # ... and of those, the ones with the company in the path (jobs.lever.co/acme/...).
 IN_PATH = re.compile(r"(greenhouse\.io|lever\.co|ashbyhq\.com|workable\.com|smartrecruiters\.com|myworkdaysite\.com|jobvite\.com"
                      r"|recruitee\.com|rippling\.com|dayforcehcm\.com|eightfold\.ai|gem\.com)$", re.I)
 # What companies put around their name in an address: acmecareers.com, join-acme.com, company=acmeP (SuccessFactors).
-AROUND = (r"(?:join|workat|workfor|careersat|jobsat|lifeat|my|the)?",
-          r"(?:careers?|jobs?|hiring|recruit(?:ing|ment)?|talent|students?|campus|internships?|group|inc|corp|ltd|canada|usa?|global)*")
+AROUND = (r"(?:join|workat|workfor|careers?(?:at)?|jobs?(?:at)?|lifeat|my|the)?",
+          r"(?:careers?|jobs?|hiring|recruit(?:ing|ment)?|talent|community|students?|campus|internships?|group|inc|corp|ltd|canada|usa?|global)*")
 
 
 def company_in(job, names):

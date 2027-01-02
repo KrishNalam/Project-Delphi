@@ -9,11 +9,12 @@ import re
 import shutil
 import sqlite3
 import threading
+import unicodedata
 from datetime import date
-from urllib.parse import unquote_plus
+from urllib.parse import unquote_plus, urlparse
 
 from config import PROFILE, ROOT
-from filters import GENERIC, block_term, company_in
+from filters import GENERIC, SERVICES, SYSTEMS, block_term, company_in
 
 def open_db(path):
     db = sqlite3.connect(path, timeout=30, check_same_thread=False)
@@ -141,7 +142,7 @@ def status_counts():
 # applied.csv is the source of truth for "did I already apply?". Add rows by hand for
 # applications you sent outside the bot and those jobs get skipped too.
 APPLIED_CSV = ROOT / "applied.csv"
-CSV_FIELDS = ["date", "company", "title", "location", "url", "source", "status"]
+CSV_FIELDS = ["date", "company", "title", "location", "url", "source", "status", "form"]  # form: the page Submit was pressed on
 # unconfirmed: Submit was pressed and nothing said whether it went through. Counts as applied, so it's never tried again
 # by itself: check your email, then run autoapply.py mark <link> submitted, or not-sent to allow another try.
 DONE = {"submitted", "manual", "unconfirmed"}
@@ -149,7 +150,7 @@ DONE = {"submitted", "manual", "unconfirmed"}
 
 # Query parameters that say where a visitor came from or how the page looks. Everything else may name the job: every job
 # site has its own (gh_jid, career_job_req_id, opportunityId, id, ...), so what isn't listed here is kept.
-TRACKING = re.compile(r"^(utm\w*|mc_[ce]id|[fgy]clid|gbraid|wbraid|msclkid|_hs\w+|_ga|gh_src|src|source|referrer|trk\w*"
+TRACKING = re.compile(r"^(utm\w*|mc_[ce]id|(fb|[fgy])clid|gbraid|wbraid|msclkid|_hs\w+|_ga|gh_src|src|source|referrer|trk\w*"
                       r"|trackingid|lever-(source|origin|via)\S*|indeed-apply-token|cmpid|jbsrc|intlink|iisn?"
                       r"|lang|language|locale|previouslocale|mobile|needsredirect|embed|in_iframe|icims|tz|tzname)(=|$)"
                       r"|^ref(id)?=(?!.*\d{3})", re.I)  # ?ref=linkedin, but ?ref=4711 may be the job
@@ -231,30 +232,57 @@ VAGUE_PLACE = re.compile(r"^$|unknown|remote|hybrid|location|various|multiple|^(
 
 
 def _cities(job):
+    """Its cities, compared without accents: Montréal is Montreal, and the Greater Toronto Area is Toronto."""
     places = job.get("locations") or (job.get("location") or "").split(";")
-    return {city.lower() for p in places if not VAGUE_PLACE.search(city := p.split(",")[0].strip())}
+    plain = ("".join(c for c in unicodedata.normalize("NFKD", p.split(",")[0]) if not unicodedata.combining(c)).strip()
+             for p in places)
+    return {re.sub(r"^greater | (metropolitan )?area$", "", city.lower()) for city in plain if not VAGUE_PLACE.search(city)}
+
+
+# A job's number or code: a UUID, three digits or more that aren't a year, or letters and digits mixed (1A2B3C4D5E).
+JOB_NUMBER = re.compile(r"[0-9a-f]{8}-[0-9a-f-]{27}|(?=[a-z\d]*\d[a-z]+\d)[a-z\d]{8,}|(?<!\d)(?!20[2-4]\d(?!\d))\d{3,}", re.I)
+JOB_PARAM = re.compile(r"job|req|post|position|vacanc|opening|opportunit|^(token|jid|jk|p?id|ref|refid)$", re.I)
 
 
 def _numbers(url):
-    """The job numbers in a link."""
-    return set(re.findall(r"[0-9a-f]{8}-[0-9a-f-]{27}|\d{3,}", link_key(url).partition("/")[2], re.I))
+    """The job numbers in a link: in its path, and in the parameters that can name a job (not a session or a company)."""
+    path, _, query = link_key(url).partition("/")[2].partition("?")
+    named = [v for k, _, v in (p.partition("=") for p in query.split("&")) if JOB_PARAM.search(k)]
+    return {n.lower() for part in (path, *named) for n in JOB_NUMBER.findall(part)}
+
+
+def _employers_own(job):
+    """Is its link in the employer's own applicant system, or on the employer's own site? Job boards number their posts,
+    often one per city for a single job, so there another number doesn't mean another job."""
+    url = "https://" + link_key(job["url"])
+    name = " ".join(w for w in block_term(job["company"]).split() if w not in LEGAL)
+    host = urlparse(url).hostname or ""
+    return bool(SYSTEMS.search(host) or not SERVICES.search(host) and company_in({"company": "", "url": url}, [name]))
 
 
 def _other_job(job, row):
-    """Same company and title, but surely not the same job: in other cities, and with different numbers on one site."""
+    """Same company and title, but surely not the same job: in other cities, and with different numbers in one applicant
+    system of the employer's."""
     here, there = _cities(job), _cities(row)
     mine, theirs = _numbers(job["url"]), _numbers(row["url"])
-    return bool(here and there and not here & there and mine - theirs and theirs - mine
+    return bool(here and there and not here & there and mine - theirs and theirs - mine and _employers_own(job)
                 and link_key(job["url"]).split("/")[0] == link_key(row["url"]).split("/")[0])
 
 
+def _links(job):
+    """What its link and its form's address compare as. A form's address without a job number of its own, like /apply, is
+    every job's there and says nothing."""
+    form = job.get("form") or ""
+    return {link_key(u) for u in (job["url"], form if _numbers(form) else "") if u.strip()}
+
+
 def same_job(job, rows):
-    """(row, sure) for the row that is this job, else (None, False). Sure: the same link, or the same company and title in
-    the same city. Not sure: the same company and title, and nothing that tells the two apart. A row with no URL stands
-    for every posting from that company."""
-    key, url, company = _key(job["company"], job["title"]), link_key(job["url"]), _key(job["company"], "")
+    """(row, sure) for the row that is this job, else (None, False). Sure: the same link or form, or the same company and
+    title in the same city. Not sure: the same company and title, and nothing that tells the two apart. A row with no URL
+    stands for every posting from that company."""
+    key, links, company = _key(job["company"], job["title"]), _links(job), _key(job["company"], "")
     for row in rows:
-        if row["url"].strip() and link_key(row["url"]) == url or (
+        if links & _links(row) or (
                 not row["url"].strip() and _key(row["company"], "") == company):
             return row, True
     titled = [r for r in rows if _key(r["company"], r["title"]) == key and not _other_job(job, r)]
@@ -318,22 +346,27 @@ def _drop_unconfirmed(job, path, status=None):
     names = rows[0] if rows else []
     if not {"url", "status", "company", "title"} <= set(names):
         return False
-    waiting = [(i, dict(zip(names, row))) for i, row in enumerate(rows) if i and len(row) == len(names)]
+    waiting = [(i, dict(zip(names, row + [""] * len(names)))) for i, row in enumerate(rows) if i and len(row) <= len(names)]
     waiting = [(i, row) for i, row in waiting if row["status"] == "unconfirmed"]
-    found, _ = same_job(job, [row for _, row in waiting])
-    if not found:
+    found, sure = same_job(job, [row for _, row in waiting])
+    if not sure:
         return False
     i = next(i for i, row in waiting if row is found)
     if status:
         rows[i][names.index("status")] = status
     else:
         del rows[i]
+    _rewrite(path, rows)
+    return True
+
+
+def _rewrite(path, rows):
     new = path.with_name(path.name + ".new")
     with open(new, "w", newline="") as f:
         csv.writer(f).writerows(rows)
-    shutil.copymode(path, new)
+    if path.exists():
+        shutil.copymode(path, new)
     os.replace(new, path)
-    return True
 
 
 def log_application(job, status, path=None):
@@ -342,35 +375,37 @@ def log_application(job, status, path=None):
     with records():
         if status != "unconfirmed" and _drop_unconfirmed(job, path, status):
             return
-        new = not path.exists()
+        rows = []
+        if path.exists():
+            with open(path, newline="") as f:
+                rows = list(csv.reader(f))
+        names = rows[0] if rows else []
+        if missing := [n for n in CSV_FIELDS if n not in names]:  # a new file, or one from before `form`
+            names = names + missing
+            _rewrite(path, [names, *(row + [""] * (len(names) - len(row)) for row in rows[1:])])
         with open(path, "a", newline="") as f:
-            writer = csv.DictWriter(f, CSV_FIELDS)
-            if new:
-                writer.writeheader()
-            writer.writerow({"date": date.today().isoformat(), "company": job["company"], "title": job["title"],
+            csv.DictWriter(f, names).writerow({"date": date.today().isoformat(), "company": job["company"], "title": job["title"],
                              "location": "; ".join(job.get("locations") or []), "url": job["url"],
-                             "source": job.get("source", ""), "status": status})
+                             "source": job.get("source", ""), "status": status, "form": job.get("form", "")})
 
 
 # What filling a form adds to a job. It belongs to the form, not in the database.
-FORM_ONLY = ("cover_letter", "posting", "fills", "seen_as", "resume", "refused")
+FORM_ONLY = ("cover_letter", "posting", "fills", "seen_as", "resume", "refused", "form")
 
 
 def submitting(job, form_url=None):
     """Call right before Submit is pressed, and press it only if this returns None: else it returns why not. The check
     and the record are one locked step, so of two forms for one job only one is ever sent. From here on nobody can tell
     whether it went through, so it's on record as unconfirmed until log_application() says it did or not_sent() says it
-    didn't, even if we crash in between. `form_url`: the form's own address, when it isn't the job's."""
+    didn't, even if we crash in between. `form_url`: the address of the page with the form. It goes on record too, so the
+    same form is refused later, whatever link leads there."""
+    job = {**job, "form": form_url or ""}
     with records():
         if why := refusal(job):
             return why
-        if form_url:  # whose form it is counts, and a job number in it. An address like /apply is every job's.
-            form = {**job, "url": form_url}
-            if name := company_in(form, [*(PROFILE.get("never_apply") or []), *(PROFILE.get("apply_yourself") or [])]):
-                return f"never apply to {name} (profile.yaml)"
-            if _numbers(form_url) and (row := next((r for r in applied_rows() if r["status"] in DONE
-                                                    and link_key(r["url"]) == link_key(form_url)), None)):
-                return f"already applied on {row['date']} ({row['status']})"
+        if name := form_url and company_in({**job, "url": form_url}, [*(PROFILE.get("never_apply") or []),
+                                                                      *(PROFILE.get("apply_yourself") or [])]):
+            return f"never apply to {name} (profile.yaml)"
         save_job({k: v for k, v in job.items() if k not in FORM_ONLY})
         set_status(job["id"], "submitting")
         log_application(job, "unconfirmed")

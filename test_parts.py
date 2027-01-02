@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import date, timedelta
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -185,9 +186,9 @@ def picture(name, age=0):
     return name
 
 
-def sent_from_agentsurf(link=LINK, age=0):
+def sent_from_agentsurf(link=LINK, age=0, form=None):
     id = store.job_id(link)
-    return quiet(autoapply.mark, link, "submitting", FORM_PAGE, picture(f"{id}-1.png", age), picture(f"{id}-2.png"))
+    return quiet(autoapply.mark, link, "submitting", form or FORM_PAGE, picture(f"{id}-1.png", age), picture(f"{id}-2.png"))
 
 
 CONFIRMS = "document.body.innerHTML = '<h1>Thank you for applying!</h1>'"
@@ -264,6 +265,7 @@ def test_never_apply_with_a_misread_name():
     def job(link, company="Ca", **more):
         return {**autoapply.sources._job("link", company, "Intern", [], link), **more}
     for link in ("https://www.initechcareers.com/1", "https://join-initech.com/1", "https://jobs.massivedynamiccareers.com/1",
+                 "https://careersinitech.com/1", "https://www.initechtalentcommunity.com/1", "https://jobsatinitech.com/1",
                  "https://career5.successfactors.eu/careers?company=initechP&career_job_req_id=5",
                  "https://career5.successfactors.com/career?career_job_req_id=5&company=MassiveDynamic"):
         assert store.refusal(job(link)), link
@@ -299,6 +301,11 @@ def test_never_apply_with_a_misread_name():
             form, '<script>{"hiringOrganization": {"name": "Google Canada"}}</script>')))
     finally:
         PROFILE["never_apply"] = saved
+    # Workday and iCIMS pages say whose they are, also at an address that doesn't.
+    for link, own in (("https://holding.wd3.myworkdayjobs.com/x/job/1", "Workday"), ("https://careers-holding.icims.com/jobs/1", "iCIMS")):
+        html = '<title>Intern</title><meta property="og:site_name" content="{}">'
+        assert "never apply to Initech" in store.refusal(job(link, "Acme", seen_as=web.company_names(link, html.format("Initech Careers"))))
+        assert own not in web.company_names(link, html.format(own)), link
     page = ('<title>Intern</title><meta property="og:site_name" content="Jobs"><script type="application/ld+json">{"title": "Intern",'
             '"hiringOrganization": {"@type": "Organization", "name": "Initech Canada"}}</script>')
     assert "Initech Canada" in web.company_names(LINK, page)
@@ -348,7 +355,7 @@ def test_different_jobs_stay_different():
         store.save_job(job(link, title=title))
     store.log_application(job("https://career5.sapsf.com/careers", title="First"), "submitted")
     assert store.submitting(job(second, title="Second"), form_url="https://career5.sapsf.com/careers") is None
-    assert "already applied" in store.submitting(job(LINK, title="Third"), form_url=second)
+    assert "never confirmed" in store.submitting(job(LINK, title="Third"), form_url=second)
 
 
 def test_ids_from_before_keep_working():
@@ -409,6 +416,114 @@ def test_same_title_in_another_city():
     assert [r["status"] for r in store.applied_rows()] == ["submitted"] and store.refusal(a) is None
 
 
+POST = "https://www.linkedin.com/jobs/view/{}"
+
+
+def next_day():
+    """The application on record is yesterday's, and a new run starts with an empty folder."""
+    store.APPLIED_CSV.write_text(store.APPLIED_CSV.read_text().replace(str(date.today()), str(date.today() - timedelta(1))))
+    shutil.rmtree(autoapply.SCRATCH, ignore_errors=True)
+
+
+def test_one_form_posted_once_per_city():
+    """A job board has two posts for one job, one per city. The first is sent one day, the second turns up the next day:
+    the same form is refused on both paths, also when the posts' titles differ."""
+    ottawa, waterloo = POST.format(4012345678), POST.format(4087654321)
+    form = (testenv.DATA / "form-4710.html").as_uri()
+    for titles in (("Intern", "Intern"), ("Intern, Ottawa", "Intern (Waterloo)")):
+        for first in ("filler", "agentsurf"):
+            for second in ("filler", "agentsurf"):
+                case = titles, first, second
+                clean()
+                store.save_job(job(ottawa, title=titles[0], city="Ottawa, ON"))
+                store.save_job(job(waterloo, title=titles[1], city="Waterloo, ON"))
+                if first == "filler":
+                    said = fill_forms([(ottawa, FORM.format(CONFIRMS))], fresh=False)
+                    assert "STATUS submitted LOGGED" in said, (case, said)
+                else:
+                    (testenv.DATA / "form-4710.html").write_text(FORM.format(CONFIRMS))
+                    listing(ottawa)
+                    assert sent_from_agentsurf(ottawa, form=form + "?utm_source=li")[0] == 0, case
+                    quiet(autoapply.mark, ottawa, "submitted")
+                next_day()
+                if second == "filler":
+                    said = fill_forms([(waterloo, None)], fresh=False)
+                    assert "REFUSED already applied" in said and "JOB" not in said, (case, said)
+                else:
+                    listing(waterloo)
+                    code, said = sent_from_agentsurf(waterloo, form=form)
+                    assert code == 1 and "NO, don't submit: already applied" in said, (case, said)
+                row, = store.applied_rows()
+                assert row["status"] == "submitted" and store.link_key(row["form"]) == store.link_key(form), (case, row)
+                assert status_of(waterloo).startswith("Skipped: already applied"), case
+
+
+def test_a_job_boards_number_is_no_proof():
+    """Another city and another number: another job in the employer's own applicant system, but not on a job board."""
+    boards = (POST, "https://ca.indeed.com/viewjob?jk=ab{}", "https://www.glassdoor.ca/job-listing/x?jl={}",
+              "https://simplify.jobs/p/{}", "https://unknown-board.example/jobs/{}", "https://docs.google.com/forms/d/{}/viewform")
+    own = ("https://boards.greenhouse.io/acme/jobs/{}", "https://acme.wd3.myworkdayjobs.com/x/job/City/Intern_R{}",
+           "https://career5.sapsf.com/careers?company=acme&career_job_req_id={}", "https://www.acme.example/careers?gh_jid={}",
+           "https://careers.acme.com/job/{}")
+    for link in boards + own:
+        clean()
+        store.log_application(job(link.format(40111), company="Acme Inc.", city="Ottawa, ON"), "submitted")
+        why = store.refusal(job(link.format(40222), company="Acme Inc.", city="Waterloo, ON"))
+        assert why is None if link in own else why.startswith(store.MAYBE), (link, why)
+    # A number that isn't the job's proves nothing either, and a form without one blocks no other job.
+    clean()
+    link, apply_page = "https://careers.acme.com/job?session={}", "https://careers.acme.com/2027/apply?session=90{}"
+    assert store.submitting(job(link.format(40111), city="Ottawa"), form_url=apply_page.format(1)) is None
+    assert store.refusal(job(link.format(40222), city="Waterloo")).startswith(store.MAYBE)
+    assert store.submitting(job(POST.format(40333), title="Data Intern"), form_url=apply_page.format(1)) is None
+    # Through both paths, with a form that has no number: the second post waits for the user.
+    clean()
+    first, second = POST.format(40111), POST.format(40222)
+    for posting, city in ((first, "Ottawa, ON"), (second, "Waterloo, ON")):
+        store.save_job(job(posting, city=city))
+    listing(first)
+    assert sent_from_agentsurf(first)[0] == 0
+    quiet(autoapply.mark, first, "submitted")
+    next_day()
+    for again in (lambda: sent_from_agentsurf(second)[1], lambda: fill_forms([(second, FORM.format(CONFIRMS))], fresh=False)):
+        listing(second)
+        said = again()
+        assert store.MAYBE in said and "JOB" not in said and len(store.applied_rows()) == 1, said
+        assert status_of(second).startswith("Needs: you, may be the same job"), said
+    # The user found out that it's another one, and applied: that's on record too.
+    assert quiet(autoapply.mark, second, "submitted")[0] == 0 and status_of(second) is None
+    assert [r["url"] for r in store.applied_rows()] == [first, second]
+
+
+def test_cities_without_accents():
+    site = "https://acme.example/jobs/{}"
+    for one, other in (("Montréal, QC", "Montreal"), ("Québec City", "Quebec City, QC"), ("Greater Toronto Area", "Toronto, ON")):
+        clean()
+        store.log_application(job(site.format(1001), city=one), "submitted")
+        assert "already applied" in store.refusal(job(site.format(1002), city=other)), one
+    assert store.link_key(LINK + "?fbclid=abc") == store.link_key(LINK + "?gclid=1&yclid=2") == store.link_key(LINK)
+
+
+def test_applied_csv_from_before():
+    """The file so far has no `form` column. It's added once, and rows without it, also ones added later, still count."""
+    clean()
+    old = "date,company,title,location,url,source,status\r\n"
+    row = '2026-12-01,Acme,"Intern, {0}",Toronto,https://acme.example/jobs/{0},t,{1}\r\n'
+    store.APPLIED_CSV.write_text(old + row.format(1001, "submitted") + row.format(1002, "unconfirmed"), newline="")
+    assert store.submitting(job(POST.format(1), title="Data Intern"), form_url="https://acme.example/jobs/1003/apply") is None
+    with open(store.APPLIED_CSV, "a", newline="") as f:
+        f.write(row.format(1004, "unconfirmed"))  # by hand, or by the old version
+    rows = store.applied_rows()
+    assert [(r["title"], r["status"], r["form"] or "") for r in rows] == [
+        ("Intern, 1001", "submitted", ""), ("Intern, 1002", "unconfirmed", ""),
+        ("Data Intern", "unconfirmed", "https://acme.example/jobs/1003/apply"), ("Intern, 1004", "unconfirmed", "")]
+    for n in (1002, 1004):
+        store.log_application(job(f"https://acme.example/jobs/{n}", title="x"), "submitted")
+    store.log_application(job("https://acme.example/jobs/1003", title="x"), "submitted")  # found by its form
+    assert [r["status"] for r in store.applied_rows()] == ["submitted"] * 4
+    assert store.APPLIED_CSV.read_text().count("date,company") == 1
+
+
 def test_same_posting_under_another_link():
     same = ["https://www.acme.example/jobs/1", "http://acme.example/jobs/1/", "https://ACME.example/jobs/1#apply",
             "https://acme.example/jobs/1/apply/", "https://acme.example/jobs/1/apply?utm_source=x#form", "https://acme.example/jobs/1?src=li"]
@@ -456,10 +571,10 @@ def fill_forms(forms, decide=lambda n, code: f"submit {code}", fresh=True):
     the n-th form asks to be approved with `code` (None = nothing). Returns what was printed."""
     links, pages = [link for link, _ in forms], {}
     for i, (link, html) in enumerate(forms):
-        page = testenv.DATA / f"form{i}.html"
+        page = testenv.DATA / f"form-471{i}.html"
         if html is not None:  # None: it leads to the same form as the first
             page.write_text(html)
-        pages[link] = (page if html is not None else testenv.DATA / "form0.html").as_uri()
+        pages[link] = (page if html is not None else testenv.DATA / "form-4710.html").as_uri()
     if fresh:
         clean()
         for i, link in enumerate(links):
