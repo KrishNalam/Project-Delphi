@@ -51,6 +51,12 @@ def blocked(job, terms):
     return next((t for t in terms if f" {t} " in company or f" {t} " in title), None)
 
 
+def company_in(job, names):
+    """The name in `names` this job's company has in it, as whole words ("acme" covers Acme Robotics), else None."""
+    company = f" {block_term(job['company'])} "
+    return next((n for n in names or () if block_term(n) and f" {block_term(n)} " in company), None)
+
+
 def block_term(text):
     """How /block stores what you typed: lowercase words, punctuation as spaces ("Ph.D" -> "ph d")."""
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()

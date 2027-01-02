@@ -1,18 +1,19 @@
-"""Job sources. Each returns a list of jobs in the shape _job() builds."""
-import hashlib
+"""Job sources. Each returns a list of jobs in the shape _job() builds.
+
+None needs a sign-in today. One that does: web.sign_in(<its sign-in page>) first, then web.surf("engine('mine'); ...").
+"""
 import json
 import logging
-import os
 import re
-import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
 
-from config import PROFILE, env
-from store import canonical
+from config import PROFILE
+from store import job_id
+from web import surf
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ def _job(source, company, title, locations, url, posted=None, sponsorship="Other
          degrees=(), terms=()):
     """degrees / terms: what the listing says it's open to ("PhD", "Summer 2027"); empty when it doesn't say."""
     return {
-        "id": hashlib.sha1(canonical(url).encode()).hexdigest()[:16],
+        "id": job_id(url),
         "source": source, "company": company, "title": title, "locations": locations or ["Unknown"],
         "url": url, "posted": posted or time.time(), "sponsorship": sponsorship, "description": description,
         "countries": countries or list({country_of(loc) for loc in locations}) or [None],
@@ -93,7 +94,6 @@ def github_repos():
     return list({(job["source"], job["id"]): job for job in jobs}.values())
 
 
-AGENTSURF = os.path.expanduser("~/.agentsurf/bin/agentsurf")
 # LinkedIn's public job search page, read in agentsurf's real browser: jobspy's guest API gets 429 every day.
 LINKEDIN_CARDS_JS = (
     'JSON.stringify([...document.querySelectorAll("ul.jobs-search__results-list li")].map(li=>({'
@@ -109,9 +109,7 @@ def linkedin_jobs(term, location, country, hours=72):
            urllib.parse.urlencode({"keywords": term, "location": location, "f_TPR": f"r{hours * 3600}"}))
     program = f"open({json.dumps(url)}); js({json.dumps(LINKEDIN_CARDS_JS)})"
     try:
-        out = subprocess.run([AGENTSURF, "run", "-s", "delphi-linkedin", "-b", "20000", "--json", program],
-                             capture_output=True, text=True, timeout=180)
-        text = json.loads(out.stdout)["text"]
+        text = surf(program, "delphi-linkedin", budget=20000)["text"]
         cards = json.loads(text[text.index("["):])
     except Exception as e:
         log.warning("linkedin (agentsurf) %s / %s: %s", country, term, e)

@@ -5,8 +5,11 @@ import json
 import tempfile
 from pathlib import Path
 
+import testenv  # noqa: F401  first: keeps the tests off your real files
+
 import apply
 import llm
+import sources
 from config import PROFILE
 
 # Greenhouse-style dropdown next to a hidden phone-country list (whose options must be ignored), a question marked
@@ -131,12 +134,13 @@ def test_fill_and_submit():
 def test_bot_flow():
     """Two Apply taps at once through bot.run_apply with a fake Telegram: the second waits its turn, questions and
     the Submit tap are answered from 'chat', and both end up in applied.csv."""
+    import autoapply
     import bot
     import store
 
     tmp = Path(tempfile.mkdtemp())
     store.APPLIED_CSV = tmp / "applied.csv"
-    bot.ROOT = tmp
+    autoapply.ROOT = tmp
     PROFILE.update(first_name="Ada", email="ada@x.com", city="Toronto", resume_pdf=str(tmp / "resume.pdf"))
     (tmp / "resume.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     apply.ANSWERS = tmp / "answers.json"
@@ -175,7 +179,7 @@ def test_bot_flow():
     jobs = []
     for i, title in enumerate(["SWE Intern", "Data Intern"]):
         (tmp / f"form{i}.html").write_text(FORM)
-        jobs.append(bot.sources._job("test", "Acme", title, ["Toronto, ON"], (tmp / f"form{i}.html").as_uri()))
+        jobs.append(sources._job("test", "Acme", title, ["Toronto, ON"], (tmp / f"form{i}.html").as_uri()))
 
     async def go():
         fake = FakeBot()

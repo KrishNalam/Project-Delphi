@@ -1,0 +1,107 @@
+"""The web helpers finding and applying share: links, AgentSurf (the agents' browser) and Yggdrasil (`ygg`, signs in
+from the user's password manager without showing the password).
+
+Nothing here waits for a person for longer than its timeout.
+"""
+import json
+import logging
+import os
+import re
+import subprocess
+import threading
+import urllib.request
+from urllib.parse import urlparse
+
+from config import PROFILE, env
+
+log = logging.getLogger(__name__)
+AGENTSURF = env("AGENTSURF_BIN", os.path.expanduser("~/.agentsurf/bin/agentsurf"))
+YGG = env("YGG_BIN", os.path.expanduser("~/.local/bin/ygg"))
+YGG_AGENT = "claude"  # the name the user's ygg rules are written for
+# ygg keeps a question open for 2 minutes, then signs in for up to 2 more, or 90 s longer with a code from a phone.
+SIGN_IN_TIMEOUT = 340
+GH_JID = re.compile(r"[?&]gh_jid=(\d+)")
+
+
+def direct_url(url):
+    """Career pages that embed Greenhouse name the job with ?gh_jid=123; Greenhouse redirects its embed link for that
+    id to the form itself (careers.withwaymo.com/jobs?gh_jid=8306841 -> job-boards.greenhouse.io/embed/...)."""
+    if match := GH_JID.search(url):
+        return f"https://boards.greenhouse.io/embed/job_app?token={match[1]}"
+    return url
+
+
+def final_url(url):
+    """Where a short link (go.vansh.nyc/eZ -> jobs.ashbyhq.com/...) lands, so the right filler picks it up."""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=20) as r:
+            return r.url
+    except Exception:  # some sites refuse scripts; the link itself is the best we have
+        return url
+
+
+def surf(program, session, budget=2000, timeout=180, keep_open=False):
+    """Run an AgentSurf program and return its result: {"ok", "text", "stats"}. Raises if it fails or takes too long.
+    keep_open leaves the page open for 10 minutes (ygg needs the tab); otherwise nothing stays running."""
+    out = subprocess.run([AGENTSURF, "run", "-s", session, "-b", str(budget), "--json", program],
+                         capture_output=True, text=True, timeout=timeout,
+                         env=os.environ | ({} if keep_open else {"AGENTSURF_STAY_OPEN": "0"}))
+    result = json.loads(out.stdout)
+    if not result.get("ok"):
+        raise RuntimeError(f"agentsurf: {result.get('text', '')[:300]}")
+    return result
+
+
+def _ygg_sign_in(url, account=None, timeout=SIGN_IN_TIMEOUT):
+    """ygg's sign_in on the open tab that shows `url`, over its MCP server (it has no command for this). Returns its
+    answer, e.g. {"status": "signed_in"} or {"status": "error", "code": "no_entry", "message": ...}."""
+    call = {"url": url, **({"account": account} if account else {})}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "delphi", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "sign_in", "arguments": call}}]
+    try:
+        ygg = subprocess.Popen([YGG, "mcp", "--agent", YGG_AGENT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+    except OSError as e:
+        return {"status": "error", "code": "no_ygg", "message": str(e)}
+    timer = threading.Timer(timeout, ygg.kill)  # closes its output, which ends the loop below
+    timer.start()
+    try:
+        for message in messages:
+            ygg.stdin.write(json.dumps(message) + "\n")
+        ygg.stdin.flush()  # left open: ygg cancels everything when its input ends
+        for line in ygg.stdout:
+            answer = json.loads(line)
+            if answer.get("id") == 2 and "method" not in answer:
+                result = answer.get("result") or {}
+                return (result.get("structuredContent") or json.loads(result["content"][0]["text"]) if result else
+                        {"status": "error", "code": "refused", "message": str(answer.get("error"))[:300]})
+        return {"status": "error", "code": "timeout", "message": f"ygg gave no answer within {timeout} s"}
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        return {"status": "error", "code": "no_answer", "message": str(e)[:300]}
+    finally:
+        timer.cancel()
+        ygg.kill()
+        ygg.wait()
+
+
+def sign_in(url, session="delphi-signin"):
+    """Open `url` (a sign-in page) in the user's always-on browser and have ygg sign in there. Returns (host, problem):
+    problem is "" when signed in. Without a ygg rule for the site, and nobody answering ygg's question, the problem
+    says so after about 2 minutes. Afterwards that browser is signed in: use engine('mine') in AgentSurf."""
+    host = urlparse(url).hostname or url
+    try:
+        page = surf(f"engine('mine'); open({json.dumps(url)})", session, timeout=90, keep_open=True)
+    except Exception as e:
+        return host, f"couldn't open the page: {str(e)[:200]}"
+    url = page.get("stats", {}).get("url") or url  # where it landed: the sign-in can be on another host
+    host = urlparse(url).hostname or host
+    answer = _ygg_sign_in(url)
+    if answer.get("code") == "ambiguous_account" and PROFILE.get("email"):  # only ever the account applications use
+        answer = _ygg_sign_in(url, account=PROFILE["email"])
+    if answer.get("status") == "signed_in":
+        return host, ""
+    return host, (answer.get("message") or answer.get("reason") or answer.get("status") or "no answer")[:200]

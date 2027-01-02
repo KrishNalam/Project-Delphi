@@ -15,12 +15,15 @@ from pydantic import BaseModel
 
 from config import PROFILE, ROOT, env
 
-MODEL = env("DELPHI_MODEL", "claude-opus-5-5")
+MODEL = env("DELPHI_MODEL", "claude-opus-5-6")
 FAST_MODEL = env("DELPHI_FAST_MODEL", "claude-haiku-5-5")
 # $ per million tokens: (input, output, cache read). Cache writes cost 1.25x input.
+# From https://platform.claude.com/docs/en/about-claude/pricing on 2027-01-02.
 PRICES = {
+    "claude-opus-5-6": (4.00, 20.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
-    "claude-sonnet-5-5": (2.00, 10.00, 0.20),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
 }
 # "cli" runs the signed-in `claude` command (Claude subscription, no API key); "api" uses ANTHROPIC_API_KEY.
@@ -161,7 +164,9 @@ class FormPlan(BaseModel):
 def _applicant(answers):
     """The prompt prefix every form-filling call shares (so it's cached once for all of them): profile, resume, rules
     and saved answers. Job, posting and fields change and go after it."""
-    profile = {k: v for k, v in PROFILE.items() if k not in ("resume_text", "search_terms", "experience", "skills")}
+    profile = {k: v for k, v in PROFILE.items() if k not in (
+        "resume_text", "resume_text_file", "search_terms", "experience", "skills", "apply_notes", "never_apply",
+        "apply_yourself")}
     return (
         "You are filling out internship applications for this applicant.\n\n"
         f"Applicant profile: {json.dumps(profile, default=str)}\n\n"
