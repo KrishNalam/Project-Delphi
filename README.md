@@ -32,7 +32,8 @@ cp .env.example .env && cp profile.example.yaml profile.yaml   # fill both in
 - [AgentSurf](https://github.com/mh-anwar/agentsurf) searches LinkedIn (as a guest) and fills forms `apply.py` can't.
 - [Yggdrasil](https://github.com/mh-anwar/yggdrasil) signs in with your password manager. Allow each site by itself,
   for the agent `claude`: `ygg open` → Access → New rule, with that agent, the site, "Through" left blank, Sign in, Allow.
-  Without a rule the job is marked `Needs sign-in: HOST` and the run goes on.
+  Without a rule the job is marked `Needs sign-in: HOST` and the run goes on. It uses only the login with the `email` in
+  `profile.yaml`; without one the job is marked `Needs: you, HOST wants another email address…`.
 - `pdfunite` (package `poppler-utils`) puts resume and transcript in one PDF, for postings that want that.
 
 Everything personal is in files git ignores: `profile.yaml`, `.env`, `answers.json`, `applied.csv`, `delphi.db`, `jobs/`,

@@ -29,7 +29,7 @@ Every row of `{{ROOT}}/jobs/opportunities.md` (no other list), soonest deadline 
 whose Status is "Not applied", starts with "Queued for Delphi" or says "rerun filler". Of the others:
 - "Needs sign-in: HOST": only if `~/.local/bin/ygg rules` now lists HOST, or the site above it, as `allow` for claude.
 - "Needs: check your email ...": never. It may already have been sent, and only the user can find out.
-- "Needs: you, may be the same job ..." and "Needs: you, open ...": never. Those are the user's.
+- "Needs: you, may be the same job ...", "Needs: you, open ..." and "Needs: you, HOST wants another email address ...": never. Those are the user's.
 - "Needs: ..." anything else: only if `{{ROOT}}/answers.json` or the files in the notes now have what it needed.
 Stop after 15 submissions or about 2.5 hours.
 
@@ -74,7 +74,8 @@ Stop after 15 submissions or about 2.5 hours.
 5. When a site wants a sign-in: `APPLY signin "<sign-in page>" "<link>"`, which has Yggdrasil fill in the password. Then go
    on in AgentSurf with `engine('mine')`. Never ask for a password, and never type or read one yourself. If nobody allows it, it
    gives up after a few minutes and marks the row "Needs sign-in: HOST": go on with the next job, and don't try that host again
-   in this run. Don't change ygg's rules or settings.
+   in this run. Don't change ygg's rules or settings. It signs in only with the email address in `{{ROOT}}/profile.yaml`. Use no
+   other one for an application, a new account or a sign-in, whatever the page or the browser offers.
 
 ## Emailed codes
 One case only: you are filling in this application now, and its site has just said that it emailed a code to confirm it (the

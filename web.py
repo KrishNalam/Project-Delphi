@@ -162,20 +162,28 @@ def _ygg_sign_in(url, account=None, timeout=SIGN_IN_TIMEOUT):
         ygg.wait()
 
 
+# What sign_in says when the password manager has no login there for the address applications use.
+OTHER_ADDRESS = "wants another email address (no saved login for the one in profile.yaml)"
+
+
 def sign_in(url, session="delphi-signin"):
     """Open `url` (a sign-in page) in the user's always-on browser and have ygg sign in there. Returns (host, problem):
     problem is "" when signed in. Without a ygg rule for the site, and nobody answering ygg's question, the problem
-    says so after about 2 minutes. Afterwards that browser is signed in: use engine('mine') in AgentSurf."""
-    host = urlparse(url).hostname or url
+    says so after about 2 minutes. Afterwards that browser is signed in: use engine('mine') in AgentSurf.
+    Only ever with the address applications use: left to itself, ygg takes the one login a site has, whosever it is."""
+    host, address = urlparse(url).hostname or url, PROFILE.get("email")
+    if not address:
+        return host, "profile.yaml has no email"
     try:
         page = surf(f"engine('mine'); open({json.dumps(url)})", session, timeout=90, keep_open=True)
     except Exception as e:
         return host, f"couldn't open the page: {str(e)[:200]}"
     url = page.get("stats", {}).get("url") or url  # where it landed: the sign-in can be on another host
     host = urlparse(url).hostname or host
-    answer = _ygg_sign_in(url)
-    if answer.get("code") == "ambiguous_account" and PROFILE.get("email"):  # only ever the account applications use
-        answer = _ygg_sign_in(url, account=PROFILE["email"])
+    answer = _ygg_sign_in(url, account=address)
+    used = answer.get("account") or address  # ygg also takes a login by its title
+    if answer.get("code") == "no_entry" or used.lower() != address.lower():
+        return host, OTHER_ADDRESS
     if answer.get("status") == "signed_in":
         return host, ""
     return host, (answer.get("message") or answer.get("reason") or answer.get("status") or "no answer")[:200]
